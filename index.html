@@ -1181,9 +1181,10 @@ async function changeCid(){
   const rec={CID:newCid, PreviousCID:oldCid};
   if(deployed) rec.NeedsDeploy="Yes";
   try{
-    await Data.updateCircuit(EDIT_ID, rec);
+    try{ await Data.updateCircuit(EDIT_ID, rec); }
+    catch(e1){ const {PreviousCID, ...bare}=rec; await Data.updateCircuit(EDIT_ID, bare); }  // PreviousCID column may not exist yet — rename still applies
     if(deployed) await Data.queueDeploy(newCid);
-  }catch(e){ alert("Change CID failed: "+e.message+"\n\n(If this mentions a missing column 'PreviousCID', run scripts/sp-add-circuit-previouscid.ps1 once.)"); return; }
+  }catch(e){ alert("Change CID failed: "+e.message); return; }
   c.CID=newCid; c.PreviousCID=oldCid; if(deployed) c.NeedsDeploy="Yes";
   $("#f_cid").value=newCid; $("#modalTitle").textContent="Edit Circuit — "+newCid;
   renderTable();
@@ -1535,9 +1536,10 @@ async function changeLpCid(){
   const rec={CID:newCid, PreviousCID:oldCid};
   if(deployed) rec.NeedsDeploy="Yes";
   try{
-    await Data.updateLocalPatch(LP_EDIT_ID, rec);
+    try{ await Data.updateLocalPatch(LP_EDIT_ID, rec); }
+    catch(e1){ const {PreviousCID, ...bare}=rec; await Data.updateLocalPatch(LP_EDIT_ID, bare); }  // PreviousCID column may not exist yet — rename still applies
     if(deployed) await Data.queueDeploy(newCid);
-  }catch(e){ alert("Change CID failed: "+e.message+"\n\n(If this mentions a missing column 'PreviousCID', run scripts/sp-add-circuit-previouscid.ps1 once.)"); return; }
+  }catch(e){ alert("Change CID failed: "+e.message); return; }
   c.CID=newCid; c.PreviousCID=oldCid; if(deployed) c.NeedsDeploy="Yes";
   $("#lp_cid").value=newCid; $("#lpModalTitle").textContent="Edit Local Patch — "+newCid;
   drawLP();
