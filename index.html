@@ -526,7 +526,7 @@
     <div class="body">
       <div class="alarm" id="dupAlarm"></div>
       <div class="grid">
-        <div class="field"><label>Circuit ID (CID) <span class="req">*</span></label><input id="f_cid" placeholder="e.g. 1001.10.10.EBH.DEMO.001_VLAN_100"/></div>
+        <div class="field"><label>Circuit ID (CID) <span class="req">*</span></label><input id="f_cid" placeholder="e.g. 1001.10.10.EBH.DEMO.001_VLAN_100"/><button type="button" class="ghost" id="changeCidBtn" style="display:none;margin-top:5px;padding:2px 8px;font-size:11px" title="Rename this circuit's CID. On a deployed circuit this rebuilds the pseudowire/patch on the switch(es) under a change control.">✎ Change CID…</button></div>
         <div class="field"><label>Customer <span class="req">*</span></label><input id="f_customer" list="dl_customers" placeholder="Pick a customer or type a new one…" autocomplete="off"/></div>
         <div class="field"><label>Service ID <span class="req">*</span></label><input id="f_serviceid" type="number" placeholder="e.g. 1"/></div>
         <div class="field"><label>Service Type <span class="req">*</span></label>
@@ -584,7 +584,7 @@
     <div class="body">
       <div class="alarm" id="lpDupAlarm"></div>
       <div class="grid">
-        <div class="field"><label>Circuit ID (CID) <span class="req">*</span></label><input id="lp_cid" placeholder="e.g. LP-1001.LAB.001"/></div>
+        <div class="field"><label>Circuit ID (CID) <span class="req">*</span></label><input id="lp_cid" placeholder="e.g. LP-1001.LAB.001"/><button type="button" class="ghost" id="lpChangeCidBtn" style="display:none;margin-top:5px;padding:2px 8px;font-size:11px" title="Rename this local patch's CID. On a deployed patch this rebuilds the patch-panel entry on the switch under a change control.">✎ Change CID…</button></div>
         <div class="field"><label>Customer <span class="req">*</span></label><input id="lp_customer" list="dl_customers" placeholder="Pick a customer or type a new one…" autocomplete="off"/></div>
         <div class="field"><label>Service Type</label>
           <select id="lp_svctype"><option value="">—</option><option>EBH</option><option>ETH</option><option>MGMT</option><option>ENT</option><option>DIA</option></select></div>
@@ -1101,7 +1101,7 @@ let EDIT_ID=null;  // null = creating a new circuit; else the SharePoint item id
 // Open the modal to create a fresh circuit
 async function openNew(){
   EDIT_ID=null; $("#modalTitle").textContent="New VPWS Circuit";
-  $("#f_cid").readOnly=false; $("#deleteBtn").style.display="none";
+  $("#f_cid").readOnly=false; $("#deleteBtn").style.display="none"; $("#changeCidBtn").style.display="none";
   await fillForm(null);
   $("#overlay").classList.add("open");
 }
@@ -1109,8 +1109,8 @@ async function openNew(){
 async function openEdit(id){
   const c=CIRCUITS.find(x=>String(x.__id)===String(id)); if(!c) return;
   EDIT_ID=id; $("#modalTitle").textContent="Edit Circuit — "+(c.CID||"");
-  $("#f_cid").readOnly=true;   // CID is the key; don't rename it here
-  $("#deleteBtn").style.display="inline-block";
+  $("#f_cid").readOnly=true;   // CID is the key; rename only via the deliberate "Change CID…" action
+  $("#deleteBtn").style.display="inline-block"; $("#changeCidBtn").style.display="inline-block";
   await fillForm(c);
   $("#overlay").classList.add("open");
 }
@@ -1147,6 +1147,48 @@ function vpwsFormFields0(g){ return {
   A_Device:g("#f_A_dev"),A_Interface:g("#f_A_int"),A_SubInt:Number(g("#f_A_sub"))||null,A_VlanTag:Number(g("#f_A_vlan"))||null,A_InnerVlanTag:Number(g("#f_A_ivlan"))||null,A_Policer:g("#f_A_pol"),A_Encap:g("#f_A_enc"),A_Reflector:g("#f_A_ref"),A_LacpPassthrough:g("#f_A_lacp"),
   B_Device:g("#f_B_dev"),B_Interface:g("#f_B_int"),B_SubInt:Number(g("#f_B_sub"))||null,B_VlanTag:Number(g("#f_B_vlan"))||null,B_InnerVlanTag:Number(g("#f_B_ivlan"))||null,B_Policer:g("#f_B_pol"),B_Encap:g("#f_B_enc"),B_Reflector:g("#f_B_ref"),B_LacpPassthrough:g("#f_B_lacp"),
 }; }
+// "Change CID…" — the deliberate rename path (CID is normally locked on edit). Renaming is NOT
+// cosmetic: the CID is the patch/pseudowire name and drives the RD/RT (see _cfgIds), so on a
+// DEPLOYED circuit this rebuilds the VPWS on the switch(es) under a change control — the static
+// configlet re-renders with the new name and CloudVision drops the old one (same ports = clean
+// in-place rebuild; moved ports vacate the old device). On a Planned circuit nothing is live, so
+// it just takes effect on the first deploy. netprov-only: the NetInventory circuit is NOT touched.
+// PreviousCID keeps the lineage (mirrors NetInventory's PreviousCircuitID).
+async function changeCid(){
+  if(!EDIT_ID) return;
+  const c=CIRCUITS.find(x=>String(x.__id)===String(EDIT_ID)); if(!c){ alert("Reopen the circuit and try again."); return; }
+  const oldCid=String(c.CID||"");
+  const nv=prompt("Change Circuit ID (CID)\n\nCurrent:\n  "+oldCid+"\n\nNew CID:", oldCid);
+  if(nv==null) return;
+  const newCid=nv.trim();
+  if(!newCid || newCid===oldCid) return;
+  if(!/[0-9]/.test(newCid)){ alert("A CID must contain at least one digit — it drives the RD/RT and the pseudowire name."); return; }
+  if(CIRCUITS.some(x=>String(x.__id)!==String(EDIT_ID) && String(x.CID||"")===newCid)){
+    alert("Another circuit already uses that CID:\n  "+newCid); return; }
+  const deployed=(c.Status==="Deployed");
+  // The CID's numeric prefix drives the RD/RT (see _cfgIds). Any rename rebuilds the pseudowire/patch
+  // NAME; a prefix change ALSO moves the route-distinguisher / route-target — a routing-level change.
+  // Both endpoints are this one row, so deploy_static re-renders A and B together in one change
+  // control; the RD/RT and names can never be left half-changed.
+  const oldP=_cfgIds(oldCid).prefix, newP=_cfgIds(newCid).prefix;
+  const rtNote = (oldP!==newP)
+    ? "\n\n⚠ The routing prefix changes ("+(oldP||"?")+" → "+(newP||"?")+"), so the RD/RT change too — both endpoints re-signal the VPWS. They redeploy together in the same change control."
+    : "\n\n(The routing prefix "+(oldP||"?")+" is unchanged, so the RD/RT stay the same — only the pseudowire/patch name and description change.)";
+  const msg=deployed
+    ? "Rename this DEPLOYED circuit?\n\n  "+oldCid+"\n     →\n  "+newCid+"\n\nThe CID is the pseudowire/patch name on the switch, so this rebuilds the VPWS under a CloudVision change control (old name removed, new name added). A brief service interruption is possible."+rtNote+"\n\nQueue the rebuild now?"
+    : "Rename this "+(c.Status||"Planned")+" circuit?\n\n  "+oldCid+"\n     →\n  "+newCid+"\n\nIt isn't deployed yet, so nothing changes on the switches now — the new CID is used on the first deploy."+rtNote+"\n\nProceed?";
+  if(!confirm(msg)) return;
+  const rec={CID:newCid, PreviousCID:oldCid};
+  if(deployed) rec.NeedsDeploy="Yes";
+  try{
+    await Data.updateCircuit(EDIT_ID, rec);
+    if(deployed) await Data.queueDeploy(newCid);
+  }catch(e){ alert("Change CID failed: "+e.message+"\n\n(If this mentions a missing column 'PreviousCID', run scripts/sp-add-circuit-previouscid.ps1 once.)"); return; }
+  c.CID=newCid; c.PreviousCID=oldCid; if(deployed) c.NeedsDeploy="Yes";
+  $("#f_cid").value=newCid; $("#modalTitle").textContent="Edit Circuit — "+newCid;
+  renderTable();
+  alert(deployed ? ("CID changed to "+newCid+" and queued for redeploy as a change control.") : ("CID changed to "+newCid+"."));
+}
 async function save(deploy){
   if(!validate())return; if(!checkDuplicate()&&!confirm("Duplicate interface/subinterface detected. Save anyway?"))return;
   for(const p of ["A","B"]){ const i=$(`#f_${p}_int`).value, mem=JSON.parse($(`#f_${p}_int`).dataset.members||"{}");
@@ -1432,9 +1474,9 @@ function drawLP(){
     || `<tr><td colspan="9" class="muted" style="padding:24px;text-align:center">No local patches yet.</td></tr>`;
 }
 async function openLpNew(){ LP_EDIT_ID=null; $("#lpModalTitle").textContent="New Local Patch";
-  $("#lp_cid").readOnly=false; $("#lpDeleteBtn").style.display="none"; await fillLpForm(null); $("#lpOverlay").classList.add("open"); }
+  $("#lp_cid").readOnly=false; $("#lpDeleteBtn").style.display="none"; $("#lpChangeCidBtn").style.display="none"; await fillLpForm(null); $("#lpOverlay").classList.add("open"); }
 async function openLpEdit(id){ const c=LP.find(x=>String(x.__id)===String(id)); if(!c)return;
-  LP_EDIT_ID=id; $("#lpModalTitle").textContent="Edit Local Patch — "+(c.CID||""); $("#lp_cid").readOnly=true;
+  LP_EDIT_ID=id; $("#lpModalTitle").textContent="Edit Local Patch — "+(c.CID||""); $("#lp_cid").readOnly=true; $("#lpChangeCidBtn").style.display="inline-block";
   $("#lpDeleteBtn").style.display="inline-block"; await fillLpForm(c); $("#lpOverlay").classList.add("open"); }
 async function fillLpForm(c){
   const set=(id,v)=>{ $(id).value=(v==null?"":v); };
@@ -1470,6 +1512,37 @@ function lpFormFields(){ const g=id=>$(id).value; return {
   A_Interface:g("#lp_A_int"),A_SubInt:Number(g("#lp_A_sub"))||null,A_VlanTag:Number(g("#lp_A_vlan"))||null,A_InnerVlanTag:Number(g("#lp_A_ivlan"))||null,A_Encap:g("#lp_A_enc"),A_Policer:g("#lp_A_pol"),A_Reflector:g("#lp_A_ref"),A_LacpPassthrough:g("#lp_A_lacp"),
   B_Interface:g("#lp_B_int"),B_SubInt:Number(g("#lp_B_sub"))||null,B_VlanTag:Number(g("#lp_B_vlan"))||null,B_InnerVlanTag:Number(g("#lp_B_ivlan"))||null,B_Encap:g("#lp_B_enc"),B_Policer:g("#lp_B_pol"),B_Reflector:g("#lp_B_ref"),B_LacpPassthrough:g("#lp_B_lacp"),
 }; }
+// "Change CID…" for a local patch. A local patch is a single-switch cross-connect with NO BGP/RD/RT
+// (see _localPatchCfg), so the CID only drives the patch-panel entry's NAME + description — there is
+// no routing-level change. On a DEPLOYED patch this still rebuilds that patch entry on the switch
+// under a change control (static configlet re-renders, old name dropped). netprov-only; PreviousCID
+// keeps the lineage.
+async function changeLpCid(){
+  if(!LP_EDIT_ID) return;
+  const c=LP.find(x=>String(x.__id)===String(LP_EDIT_ID)); if(!c){ alert("Reopen the local patch and try again."); return; }
+  const oldCid=String(c.CID||"");
+  const nv=prompt("Change Local Patch CID\n\nCurrent:\n  "+oldCid+"\n\nNew CID:", oldCid);
+  if(nv==null) return;
+  const newCid=nv.trim();
+  if(!newCid || newCid===oldCid) return;
+  if(LP.some(x=>String(x.__id)!==String(LP_EDIT_ID) && String(x.CID||"")===newCid)){
+    alert("Another local patch already uses that CID:\n  "+newCid); return; }
+  const deployed=(c.Status==="Deployed");
+  const msg=deployed
+    ? "Rename this DEPLOYED local patch?\n\n  "+oldCid+"\n     →\n  "+newCid+"\n\nThe CID is the patch-panel entry name on the switch, so this rebuilds it under a CloudVision change control (old name removed, new name added). A brief interruption is possible.\n\nQueue the rebuild now?"
+    : "Rename this "+(c.Status||"Planned")+" local patch?\n\n  "+oldCid+"\n     →\n  "+newCid+"\n\nIt isn't deployed yet, so nothing changes on the switch now — the new CID is used on the first deploy.\n\nProceed?";
+  if(!confirm(msg)) return;
+  const rec={CID:newCid, PreviousCID:oldCid};
+  if(deployed) rec.NeedsDeploy="Yes";
+  try{
+    await Data.updateLocalPatch(LP_EDIT_ID, rec);
+    if(deployed) await Data.queueDeploy(newCid);
+  }catch(e){ alert("Change CID failed: "+e.message+"\n\n(If this mentions a missing column 'PreviousCID', run scripts/sp-add-circuit-previouscid.ps1 once.)"); return; }
+  c.CID=newCid; c.PreviousCID=oldCid; if(deployed) c.NeedsDeploy="Yes";
+  $("#lp_cid").value=newCid; $("#lpModalTitle").textContent="Edit Local Patch — "+newCid;
+  drawLP();
+  alert(deployed ? ("CID changed to "+newCid+" and queued for redeploy as a change control.") : ("CID changed to "+newCid+"."));
+}
 async function saveLP(deploy){
   if(!lpValidate())return;
   const chosen=$("#lp_status").value||"Planned";
@@ -1529,6 +1602,7 @@ function wireLp(){
   $("#lpSearch").oninput=drawLP; document.querySelectorAll("[data-lpcol]").forEach(i=>i.addEventListener("input",drawLP));
   $("#lpCancelBtn").onclick=()=>{ LP_EDIT_ID=null; $("#lpOverlay").classList.remove("open"); };
   $("#lpSaveBtn").onclick=()=>saveLP(false); $("#lpSaveDeployBtn").onclick=()=>saveLP(true);
+  $("#lpChangeCidBtn").onclick=changeLpCid;
   $("#lpCfgBtn").onclick=()=>showLpConfig(lpFormFields());
   $("#lpDiffBtn").onclick=()=>{ const src=LP.find(x=>String(x.__id)===String(LP_EDIT_ID))||{};
     showLpDiff(Object.assign({}, lpFormFields(), {LastDeployedConfig:src.LastDeployedConfig})); };
@@ -2257,6 +2331,7 @@ function wireUi(){
   $("#overlay").addEventListener("mousedown",e=>{ if(e.target===e.currentTarget){ EDIT_ID=null; e.currentTarget.classList.remove("open"); } });
   $("#dashOverlay").addEventListener("mousedown",e=>{ if(e.target===e.currentTarget) e.currentTarget.classList.remove("open"); });
   $("#saveBtn").onclick=()=>save(false); $("#saveDeployBtn").onclick=()=>save(true);
+  $("#changeCidBtn").onclick=changeCid;
   $("#cfgCircuitBtn").onclick=()=>showCircuitConfig(vpwsFormFields());
   // Diff current form values vs the edited circuit's last-deployed snapshot (reflects unsaved edits).
   $("#diffCircuitBtn").onclick=()=>{ const src=CIRCUITS.find(x=>String(x.__id)===String(EDIT_ID))||{};
