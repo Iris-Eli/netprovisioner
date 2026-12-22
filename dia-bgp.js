@@ -80,21 +80,68 @@ const DiaBgp=(()=>{
     v4:lines(f.PrefixesV4),v6:lines(f.PrefixesV6),policies:parse(f.Policies),notes:f.Notes||""});
   const toC=c=>({Title:c.name,ASN:c.asn?String(c.asn):"",Community:c.community,Status:c.active?"Active":"Community only",LocalPref:c.pref,PrefixesV4:c.v4.join("\n"),PrefixesV6:c.v6.join("\n"),Policies:JSON.stringify(c.policies),Notes:c.notes,LastEditor:host.who()});
   const fromS=f=>({id:String(f.id),mod:f.Modified,by:f.LastEditor||"",neighbor:f.Title||"",router:f.Router||"",type:f.PeerType||"",name:f.PeerName||"",asn:num(f.ASN),ourIp:f.OurIP||"",iface:f.Interface||"",send:f.Send||"",
-    max:num(f.MaxRoutes),dflt:yes(f.AcceptDefault),accept:lines(f.AcceptPrefixes),bfd:yes(f.BFD),key:yes(f.NeedsKey),on:yes(f.Enabled),group:f.PeerGroup||"",pre:yes(f.Prepend)});
+    max:num(f.MaxRoutes),dflt:yes(f.AcceptDefault),accept:lines(f.AcceptPrefixes),bfd:yes(f.BFD),key:yes(f.NeedsKey),on:yes(f.Enabled),group:f.PeerGroup||"",pre:yes(f.Prepend),ann:yes(f.Announce)});
   const yn=b=>b?"Yes":"No";
   const toS=s=>({Title:s.neighbor,Router:s.router,PeerType:s.type,PeerName:s.name,ASN:String(s.asn||""),OurIP:s.ourIp,Interface:s.iface,Send:s.type==="Customer"?s.send:"",MaxRoutes:s.max,AcceptDefault:yn(s.dflt),AcceptPrefixes:s.accept.join("\n"),
-    BFD:yn(s.bfd),NeedsKey:yn(s.key),Enabled:yn(s.on),PeerGroup:s.group,Prepend:yn(s.pre),LastEditor:host.who()});
+    BFD:yn(s.bfd),NeedsKey:yn(s.key),Enabled:yn(s.on),PeerGroup:s.group,Prepend:yn(s.pre),Announce:yn(s.ann),LastEditor:host.who()});
   async function load(){
     loaded=true; root.querySelector("#dbBody").innerHTML=`<div class="muted" style="padding:24px;text-align:center">Loading…</div>`; missing="";
     try{ const [c,s,d]=await Promise.all([host.items(LISTS.customers),host.items(LISTS.sessions),host.items(LISTS.devices)]);
       ROUTERS=d.filter(x=>x.Core==="DIA"&&/-R-/.test(x.Title||"")&&x.Status!=="Retired").map(x=>x.Title).sort();
       C=c.map(fromC).sort((a,b)=>a.name.localeCompare(b.name)); S=s.map(fromS).sort((a,b)=>(TYPES.indexOf(a.type)-TYPES.indexOf(b.type))||a.name.localeCompare(b.name)||a.neighbor.localeCompare(b.neighbor)); }
     catch(e){ missing=/List not found/.test(e.message)?"The DIA BGP lists aren't in SharePoint yet. An admin runs scripts/create_dia_bgp_lists.ps1 once.":"Couldn't load: "+e.message; C=[]; S=[]; }
+    if(!missing) try{ await loadLive(); }catch(e){ liveNote="Couldn't read the saved router configs"; }
     try{ R=(await host.items(LISTS.runs)).filter(r=>/^DIA BGP/.test(r.Mode||"")).sort((a,b)=>String(b.Title).localeCompare(String(a.Title))); }catch(e){ R=[]; }
     draw();
   }
   const lastSubmit=()=>{ const r=R.find(x=>x.Mode==="DIA BGP submit"&&/^(Submitted|No change)/.test(x.Result||"")); return r?Date.parse(r.Title):0; };
   const pending=()=>{ const t=lastSubmit(); return t?C.concat(S).filter(x=>Date.parse(x.mod)>t):[]; };
+
+  /* ---- what the routers have now, read from the latest saved configs ---- */
+  let LIVE={}, liveNote="";
+  const short=i=>i.replace("Port-Channel","Po").replace("Ethernet","Et");
+  function readConfig(text){
+    const ports=[], members={}, nbr={}, t="\n"+String(text||"").replace(/\r/g,"");
+    for(const m of t.matchAll(/\ninterface (\S+)((?:\n   .*)*)/g)){
+      const g=/\n   channel-group (\d+) /.exec(m[2]); if(g) (members["Port-Channel"+g[1]]=members["Port-Channel"+g[1]]||[]).push(m[1]);
+      if(!/\n   vrf INTERNET(?=\n|$)/.test(m[2])) continue;
+      for(const a of m[2].matchAll(/\n   ip(?:v6)? address (\S+\/\d+)/g)){ const n=net(a[1]); if(n) ports.push({name:m[1],n}); } }
+    const bgp=(/\nrouter bgp [^\n]*((?:\n   .*|\n *!)*)/.exec(t)||[])[1]||"", vrf=(/\n   vrf INTERNET((?:\n      .*|\n *!(?!\n   vrf))*)/.exec(bgp)||[])[1]||"";
+    for(const m of vrf.matchAll(/\n      neighbor (\S+) (.+)/g)){ const x=nbr[m[1]]=nbr[m[1]]||{on:true,rin:"",rout:"",port:"",members:[]}, r=/^route-map (\S+) (in|out)$/.exec(m[2]);
+      if(m[2]==="shutdown") x.on=false; if(r) x["r"+r[2]]=r[1]; }
+    Object.keys(nbr).forEach(k=>{ const a=ipNum(k); if(!a){ delete nbr[k]; return; } const p=ports.find(p=>p.n.v===a.v&&a.n>=p.n.lo&&a.n<=p.n.hi); if(p){ nbr[k].port=p.name; nbr[k].members=members[p.name.replace(/\..*/,"")]||[]; } });
+    return {nbr,text:t.slice(1)};
+  }
+  const place=(r,x)=>`${r} ${x.port?short(x.port)+(x.members.length?` (${x.members.map(short).join(", ")})`:""):"no matching port"}`;
+  const customerLive=name=>Object.entries(LIVE).flatMap(([r,l])=>Object.entries(l.nbr).filter(([ip,x])=>x.rin.replace(/_IN_V[46]$/,"")==="CUST_"+name||S.some(s=>s.type==="Customer"&&s.name===name&&s.router===r&&s.neighbor===ip)).map(([ip,x])=>({r,ip,...x})));
+  async function loadLive(){
+    LIVE={}; liveNote=""; if(!host.config) return;
+    const got=await Promise.all(ROUTERS.map(r=>host.config(r).then(c=>c&&[r,c],()=>null))), ok=got.filter(Boolean); ok.forEach(([r,c])=>LIVE[r]=readConfig(c.text));
+    const when=ok.map(([r,c])=>c.pulled).filter(Boolean).sort()[0]; liveNote=ok.length?`Router columns are from the saved configs${when?" of "+when:""}`+(ok.length<ROUTERS.length?` (${ROUTERS.length-ok.length} router${ROUTERS.length-ok.length>1?"s":""} not saved yet)`:""):"No saved router configs yet";
+  }
+  /* one route map from a config, followed by every list it uses */
+  function policyFrom(text,map){
+    const pick=re=>[...("\n"+text).matchAll(re)].map(m=>m[0].slice(1)), maps=pick(new RegExp("\\nroute-map "+map+" (?:permit|deny) \\d+(?:\\n   .*)*","g")), body=maps.join("\n"), out=[...maps];
+    [...new Set([...body.matchAll(/match (ip|ipv6) address prefix-list (\S+)/g)].map(m=>m[1]+" "+m[2]))].forEach(x=>{ const [k,n]=x.split(" "); out.push(...pick(new RegExp("\\n"+k+" prefix-list "+n+"(?:\\n   .*)*","g"))); });
+    [...new Set([...body.matchAll(/match community (\S+)/g)].map(m=>m[1]))].forEach(n=>out.push(...pick(new RegExp("\\nip community-list (?:regexp )?"+n+" .*","g"))));
+    return out.join("\n!\n");
+  }
+  const rangesOn=(text,name,v)=>{ const m=new RegExp("\\n"+(v===4?"ip":"ipv6")+" prefix-list CUST_"+name+"_V"+v+"((?:\\n   .*)*)").exec("\n"+text); return m?[...m[1].matchAll(/permit (\S+(?: le \d+)?)/g)].map(x=>x[1]):null; };
+  /* the config a customer's settings become: the same lines dia_bgp/render.py writes */
+  function customerPolicy(c){
+    const tag=`11758:${c.community||"?"}`, out=[`ip community-list CUST_${c.name} permit ${tag}`];
+    [[4,c.v4],[6,c.v6]].forEach(([v,list])=>{ if(!list.length||!c.active) return; const ip=v===4?"ip":"ipv6", n=`CUST_${c.name}`, max=v===4?32:128;
+      const rows=list.map(p=>{ const m=/^(\S+?)\/(\d+)(?: le (\d+))?$/.exec(p)||[p,p,"",""]; return {n:`${m[1]}/${m[2]}`,len:+m[2],le:+(m[3]||m[2])}; });
+      const pl=(name,f)=>out.push(`${ip} prefix-list ${name}\n`+rows.map((r,i)=>`   seq ${10*(i+1)} permit ${r.n}${f(r)>r.len?" le "+f(r):""}`).join("\n"));
+      pl(`${n}_V${v}`,r=>r.le); pl(`${n}_BH_V${v}`,()=>max);
+      const rm=(act,q2,match,set)=>out.push([`route-map ${n}_IN_V${v} ${act} ${q2}`].concat(match.map(x=>"   match "+x),(set||[]).map(x=>"   set "+x)).join("\n")), here=`${ip} address prefix-list ${n}_V${v}`, both=`community 65000:4000 ${tag} additive`;
+      rm("deny",10,["community INTERNAL_TAGS"]);
+      rm("permit",20,["community BLACKHOLE_REQUEST",`${ip} address prefix-list ${n}_BH_V${v}`],["local-preference 500",v===4?"ip next-hop 192.0.2.1":"ipv6 next-hop 100::1",`community 65000:666 ${tag} no-export additive`]);
+      rm("deny",30,[`${ip} address prefix-list TOO_SPECIFIC_V${v}`]);
+      [[40,"PREF_LOWEST",5],[50,"PREF_LOWER",12],[60,"PREF_LOW",50],[70,"PREF_RAISE",150]].forEach(([k,l,p])=>rm("permit",k,["community "+l,here],["local-preference "+p,both]));
+      rm("permit",100,[here],["local-preference "+c.pref,both]); });
+    return out.join("\n!\n");
+  }
 
   /* ---- drawing ---- */
   const E=s=>host.esc(s), q=s=>root.querySelector(s);
@@ -105,24 +152,26 @@ const DiaBgp=(()=>{
     root.querySelectorAll("#dbSeg button").forEach(b=>b.classList.toggle("active",b.dataset.view===view));
     q("#dbNew").style.display=view==="sessions"||view==="customers"?"":"none"; q("#dbNew").textContent=view==="customers"?"+ New customer":"+ New connection";
     const bad=C.reduce((n,c)=>n+(customerProblems(c,C).length?1:0),0)+S.reduce((n,s)=>n+(sessionProblems(s,S,C).length?1:0),0), p=pending();
-    q("#dbHealth").innerHTML=missing?`<span class="chip warn"><span>${E(missing)}</span></span>`:chip("Customers",C.length)+chip("Connections",S.length)+chip("Turned on",S.filter(s=>s.on).length,"ok")+(bad?chip("Need fixing",bad,"warn"):"")+(p.length?chip("Changed since the last change control",p.length,"pend"):"");
+    q("#dbHealth").innerHTML=missing?`<span class="chip warn"><span>${E(missing)}</span></span>`:chip("Customers",C.length)+chip("Connections",S.length)+chip("Turned on",S.filter(s=>s.on).length,"ok")+(bad?chip("Need fixing",bad,"warn"):"")+(p.length?chip("Changed since the last change control",p.length,"pend"):"")+(liveNote?`<span class="muted" style="font-size:12px;align-self:center">${E(liveNote)}</span>`:"");
     q("#dbCheck").disabled=q("#dbSubmit").disabled=!!missing||bad>0;
     const t=(q("#dbSearch").value||"").trim().toLowerCase(), hit=(...x)=>!t||x.join(" ").toLowerCase().includes(t);
     ({sessions:drawSessions,customers:drawCustomers,policy:drawPolicy,runs:drawRuns})[view](hit);
   }
   const issue=l=>l.length?`<span class="pill Failed" title="${E(l.join("\n"))}">Fix: ${E(l[0])}</span>`:"";
+  function onRouter(s){ const l=LIVE[s.router], x=l&&l.nbr[s.neighbor]; if(!l) return "—"; if(!x) return `<span class="muted">Not yet</span>`;
+    return `${E(x.port?short(x.port)+(x.members.length?` (${x.members.map(short).join(", ")})`:""):"no matching port")} <span class="pill ${x.on?"Deployed":"Pending"}">${x.on?"On":"Off"}</span>`; }
   function drawSessions(hit){
     const rows=S.filter(s=>hit(s.name,s.neighbor,s.router,s.type,s.asn,s.iface));
-    q("#dbBody").innerHTML=`<table><thead><tr><th>Type</th><th>Name</th><th>AS</th><th>Router</th><th>Neighbor</th><th>Our port and address</th><th>We send</th><th>Route limit</th><th>State</th><th></th></tr></thead><tbody>`
+    q("#dbBody").innerHTML=`<table><thead><tr><th>Type</th><th>Name</th><th>AS</th><th>Router</th><th>Neighbor</th><th>Our port and address</th><th>We send</th><th>Route limit</th><th>State</th><th>On the router</th><th></th></tr></thead><tbody>`
       +(rows.length?rows.map(s=>`<tr><td>${E(s.type)}</td><td><b>${E(s.name)}</b></td><td>${E(s.asn)}</td><td>${E(s.router)}</td><td>${E(s.neighbor)}</td><td>${E([s.iface,s.ourIp].filter(Boolean).join(" · ")||"already set up")}</td>
-      <td>${E(s.type==="Customer"?s.send:"Our space and customers"+(s.pre||s.type==="Distant peering"?", prepended":""))}</td><td>${s.max===null?"group":E(s.max)}</td><td><span class="pill ${s.on?"Deployed":"Pending"}">${s.on?"On":"Off"}</span> ${s.key?'<span class="muted">needs key</span>':""} ${issue(sessionProblems(s,S,C))}</td>
-      <td><button class="ghost" data-es="${E(s.id)}">Edit</button></td></tr>`).join(""):empty(10,"No connections match."))+`</tbody></table>`;
+      <td>${s.type!=="Customer"&&!s.ann?`<span class="muted">Nothing (receive only)</span>`:E(s.type==="Customer"?s.send:"Our space and customers"+(s.pre||s.type==="Distant peering"?", prepended":""))}</td><td>${s.max===null?"group":E(s.max)}</td><td><span class="pill ${s.on?"Deployed":"Pending"}">${s.on?"On":"Off"}</span> ${s.key?'<span class="muted">needs key</span>':""} ${issue(sessionProblems(s,S,C))}</td>
+      <td>${onRouter(s)}</td><td style="white-space:nowrap"><button class="ghost" data-vs="${E(s.id)}">Policy</button> <button class="ghost" data-es="${E(s.id)}">Edit</button></td></tr>`).join(""):empty(11,"No connections match."))+`</tbody></table>`;
   }
   function drawCustomers(hit){
     const rows=C.filter(c=>hit(c.name,c.asn,c.community,c.v4.join(" "),c.v6.join(" ")));
-    q("#dbBody").innerHTML=`<table><thead><tr><th>Customer</th><th>AS</th><th>Own community</th><th>Every customer</th><th>Preference</th><th>IPv4</th><th>IPv6</th><th>Connections</th><th>Policy changes</th><th>Notes</th><th></th></tr></thead><tbody>`
+    q("#dbBody").innerHTML=`<table><thead><tr><th>Customer</th><th>AS</th><th>Own community</th><th>Every customer</th><th>Preference</th><th>IPv4</th><th>IPv6</th><th>Connections</th><th>On Arista</th><th>Policy changes</th><th>Notes</th><th></th></tr></thead><tbody>`
       +(rows.length?rows.map(c=>`<tr><td><b>${E(c.name)}</b> ${c.active?"":'<span class="muted">community only</span>'}</td><td>${E(c.asn||"")}</td><td>11758:${E(c.community)}</td><td class="muted">65000:4000</td><td>${E(c.pref)}</td><td>${c.v4.length}</td><td>${c.v6.length}</td>
-      <td>${S.filter(s=>s.type==="Customer"&&s.name===c.name).length}</td><td>${c.policies.map(p=>E(label(p.target)+": "+p.action)).join("<br>")||"—"}</td><td class="notes">${E(c.notes)} ${issue(customerProblems(c,C))}</td><td><button class="ghost" data-ec="${E(c.id)}">Edit</button></td></tr>`).join(""):empty(11,"No customers match."))+`</tbody></table>`;
+      <td>${S.filter(s=>s.type==="Customer"&&s.name===c.name).length}</td><td>${customerLive(c.name).map(x=>E(place(x.r,x))+(x.on?"":' <span class="muted">off</span>')).filter((x,i,a)=>a.indexOf(x)===i).join("<br>")||'<span class="muted">Not yet</span>'}</td><td>${c.policies.map(p=>E(label(p.target)+": "+p.action)).join("<br>")||"—"}</td><td class="notes">${E(c.notes)} ${issue(customerProblems(c,C))}</td><td style="white-space:nowrap"><button class="ghost" data-vc="${E(c.id)}">Policy</button> <button class="ghost" data-ec="${E(c.id)}">Edit</button></td></tr>`).join(""):empty(12,"No customers match."))+`</tbody></table>`;
   }
   const label=t=>t==="transit"?"All transit":t==="peering"?"All peering":t;
   function drawPolicy(hit){
@@ -138,11 +187,32 @@ const DiaBgp=(()=>{
       +(R.length?R.slice(0,30).map(r=>`<tr><td>${E(new Date(r.Title).toLocaleString())}</td><td>${E(String(r.Mode).replace("DIA BGP ",""))}</td><td>${E(r.Result)}</td><td>${E(r.ChangeControl)}</td><td class="muted">${E(r.RequestedBy)}</td><td class="notes">${E(r.Detail)}</td></tr>`).join(""):empty(6,"Nothing submitted yet."))+`</tbody></table>`;
   }
 
+  /* ---- policy view ---- */
+  const PRE="margin:8px 0 0;padding:12px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font:12.5px/1.5 ui-monospace,monospace;overflow:auto;max-height:46vh;white-space:pre";
+  function view1(title,parts){ q("#dbVTitle").textContent=title; q("#dbVBody").innerHTML=parts.map(([h,t,pre])=>`<div style="margin:0 0 16px"><b style="font-size:13.5px">${E(h)}</b>${pre?`<pre style="${PRE}">${E(t)}</pre>`:`<div class="muted" style="font-size:13px;margin-top:4px;white-space:pre-line">${E(t)}</div>`}</div>`).join(""); q("#dbVEdit").style.display="none"; q("#dbView").classList.add("open"); }
+  function viewCustomer(c){
+    const live=customerLive(c.name), parts=[["Where it is on Arista",live.length?live.map(x=>`${place(x.r,x)} · neighbor ${x.ip} · ${x.on?"on":"off"}`).join("\n"):"Not on an Arista router yet. The import policy goes to a router with the customer's first connection there."]];
+    [...new Set(live.map(x=>x.r))].forEach(r=>[[4,c.v4],[6,c.v6]].forEach(([v,want])=>{ const have=rangesOn(LIVE[r].text,c.name,v); if(!have&&!want.length) return; const h=have||[], add=want.filter(p=>!h.includes(p)), gone=h.filter(p=>!want.includes(p));
+      parts.push([`${r}, IPv${v} ranges`,add.length||gone.length?add.map(p=>"+ "+p+" (waiting for a change control)").concat(gone.map(p=>"− "+p+" (still on the router)")).join("\n"):"Same as here"]); }));
+    parts.push(["Announced to others",c.policies.length?c.policies.map(p=>`${label(p.target)}: ${p.action==="deny"?"not announced":p.action}`).join("\n"):"Normally, to all transit and peering. Change it on Policy manipulation."]);
+    parts.push(["Policy from the settings here",customerPolicy(c),1]);
+    view1(c.name,parts); const b=q("#dbVEdit"); b.style.display=""; b.onclick=()=>{ q("#dbView").classList.remove("open"); open("customer",c); };
+  }
+  function viewSession(s){
+    const l=LIVE[s.router], x=l&&l.nbr[s.neighbor], t=`${s.name} · ${s.neighbor}`;
+    if(!x) return view1(t,[["On the router",l?`Not on ${s.router} yet. It arrives with the next approved change control.`:`No saved config for ${s.router} yet.`]]);
+    view1(t,[["On the router",`${place(s.router,x)} · ${x.on?"on":"off"}`],[`What we accept: ${x.rin}`,policyFrom(l.text,x.rin),1],[`What we send: ${x.rout}`,policyFrom(l.text,x.rout),1]]);
+  }
+
   /* ---- editor ---- */
   const fld=(id,l,h,w)=>`<div class="field" style="${w?"grid-column:1/-1":""}"><label for="${id}">${l}</label>${h}</div>`;
   const inp=(id,v,ph)=>`<input id="${id}" value="${E(v==null?"":v)}" placeholder="${E(ph||"")}"/>`;
   const sel=(id,o,v)=>`<select id="${id}">${o.map(x=>`<option${x===v?" selected":""}>${E(x)}</option>`).join("")}</select>`;
   const area=(id,v,ph)=>`<textarea id="${id}" rows="6" placeholder="${E(ph)}" style="padding:9px 11px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font:13px ui-monospace,monospace">${E(v.join("\n"))}</textarea>`;
+  const rangeRow=(v,p)=>{ const m=/^(\S*?)(?:\/(\d+))?(?: le (\d+))?$/.exec(p||"")||["",p,"",""], base=m[2]?`${m[1]}/${m[2]}`:m[1];
+    return `<div class="dbR" style="display:flex;gap:8px;align-items:center;margin:0 0 6px"><input class="dbP" aria-label="IPv${v} range" value="${E(base)}" placeholder="${v===4?"203.0.113.0/24":"2001:db8::/32"}" style="flex:1 1 200px;font-family:ui-monospace,monospace"/><span class="muted" style="font-size:12.5px;white-space:nowrap">down to /</span><input class="dbL" aria-label="Longest prefix accepted" value="${E(m[3]||"")}" placeholder="same" inputmode="numeric" style="width:70px;flex:none"/><button type="button" class="ghost" data-rx title="Remove this range">Remove</button></div>`; };
+  const ranges=(v,list)=>`<div class="field" style="grid-column:1/-1"><label>IPv${v} ranges we accept</label><div id="db_r${v}">${list.map(p=>rangeRow(v,p)).join("")}</div><div><button type="button" class="ghost" data-ra="${v}">+ Add IPv${v} range</button> <button type="button" class="ghost" data-rp="${v}">Paste a list</button></div></div>`;
+  const readRanges=v=>[...root.querySelectorAll(`#db_r${v} .dbR`)].map(r=>{ const p=r.querySelector(".dbP").value.trim().toLowerCase(), l=r.querySelector(".dbL").value.trim().replace(/^\//,""); return p?p+(l&&l!==p.split("/")[1]?" le "+l:""):""; }).filter(Boolean);
   const GRID=`style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:0 16px"`;
   function open(kind,row){
     edit={kind,id:row?row.id:null,base:row||null,dirty:false};
@@ -151,28 +221,28 @@ const DiaBgp=(()=>{
       q("#dbTitle").textContent=row?c.name:"New customer";
       q("#dbForm").innerHTML=`<div ${GRID}>`+fld("db_name","Name",inp("db_name",c.name,"EXAMPLE_ELECTRIC"))+fld("db_asn","AS number",inp("db_asn",c.asn))+fld("db_tag","Own community (11758:…)",inp("db_tag",c.community))
         +fld("db_status","Status",sel("db_status",["Active","Community only"],c.active?"Active":"Community only"))+fld("db_pref","Preference (100 is normal)",inp("db_pref",c.pref))
-        +fld("db_v4","IPv4 prefixes, one per line",area("db_v4",c.v4,"203.0.113.0/24\n198.51.100.0/22 le 24"),1)+fld("db_v6","IPv6 prefixes, one per line",area("db_v6",c.v6,"2001:db8::/32 le 48"),1)+fld("db_notes","Notes",inp("db_notes",c.notes),1)+`</div>`;
-    }else{ const s=row||{type:"Customer",router:ROUTERS[0],name:"",asn:null,neighbor:"",ourIp:"",iface:"",send:"Full and default",max:null,dflt:false,accept:[],bfd:false,key:false,on:false,group:"",pre:false};
+        +ranges(4,c.v4)+ranges(6,c.v6)+fld("db_notes","Notes",inp("db_notes",c.notes),1)+`</div><details id="dbPrevBox"><summary style="cursor:pointer;font-size:13px">Policy these settings become</summary><pre id="dbPrev" style="${PRE}"></pre></details>`;
+    }else{ const s=row||{type:"Customer",router:ROUTERS[0],name:"",asn:null,neighbor:"",ourIp:"",iface:"",send:"Full and default",max:null,dflt:false,accept:[],bfd:false,key:false,on:false,group:"",pre:false,ann:false};
       q("#dbTitle").textContent=row?`${s.name} · ${s.neighbor}`:"New connection"; const box=(id,l,v)=>`<label style="display:flex;gap:8px;align-items:center;font-size:13px;margin:4px 0"><input type="checkbox" id="${id}"${v?" checked":""}/> ${l}</label>`;
       q("#dbForm").innerHTML=`<div ${GRID}>`+fld("db_type","Type",sel("db_type",TYPES,s.type))+fld("db_router","Router",sel("db_router",ROUTERS,s.router))+fld("db_name","Name",`<input id="db_name" list="dbNames" value="${E(s.name)}" placeholder="Customer or provider"/><datalist id="dbNames"></datalist>`)
         +fld("db_asn","Their AS number",inp("db_asn",s.asn))+fld("db_nbr","Their address (neighbor)",inp("db_nbr",s.neighbor))+fld("db_our","Our address / length",inp("db_our",s.ourIp,"empty if the port is already set up"))+fld("db_if","Our port",inp("db_if",s.iface,"Ethernet7/1"))
         +fld("db_max","Route limit",inp("db_max",s.max,s.group?"from the exchange group":"e.g. 100"))+`<div data-for="Customer">`+fld("db_send","We send",sel("db_send",SENDS,s.send||"Full and default"))+`</div></div>`
         +`<div data-for="Cache">`+fld("db_accept","Prefixes to accept from the cache, one per line (empty = none)",area("db_accept",s.accept,""),1)+`</div>`
-        +`<div data-for="Transit">`+box("db_dflt","Accept a default route from them (preference 9)",s.dflt)+`</div>`+`<div data-for="Peering">`+box("db_pre","Prepend our AS once to this peer",s.pre)+`</div>`+box("db_bfd","BFD",s.bfd)+box("db_key","Uses a BGP password (kept in Core Config, never here)",s.key)+box("db_on","<b>Turned on</b>",s.on)
+        +`<div data-for="Transit">`+box("db_dflt","Accept a default route from them (preference 9)",s.dflt)+`</div>`+`<div data-for="Peering">`+box("db_pre","Prepend our AS once to this peer",s.pre)+`</div>`+`<div data-not="Customer">`+box("db_ann","Announce our routes to them (off = receive only)",s.ann)+`</div>`+box("db_bfd","BFD",s.bfd)+box("db_key","Uses a BGP password (kept in Core Config, never here)",s.key)+box("db_on","<b>Turned on</b>",s.on)
         +`<div class="muted" id="dbPreset" style="font-size:12.5px;margin-top:10px"></div>`;
       edit.group=s.group; }
     sync(); q("#dbOverlay").classList.add("open");
   }
   function read(){
     const v=id=>{ const e=q("#"+id); return e?e.value.trim():""; }, on=id=>!!(q("#"+id)||{}).checked, b=edit.base||{};
-    if(edit.kind==="customer") return {...b,id:edit.id,name:v("db_name").toUpperCase(),asn:num(v("db_asn")),community:num(v("db_tag")),active:v("db_status")==="Active",pref:num(v("db_pref")),v4:lines(v("db_v4")),v6:lines(v("db_v6")),policies:b.policies||[],notes:v("db_notes")};
+    if(edit.kind==="customer") return {...b,id:edit.id,name:v("db_name").toUpperCase(),asn:num(v("db_asn")),community:num(v("db_tag")),active:v("db_status")==="Active",pref:num(v("db_pref")),v4:readRanges(4),v6:readRanges(6),policies:b.policies||[],notes:v("db_notes")};
     const type=v("db_type"); return {...b,id:edit.id,type,router:v("db_router"),name:v("db_name").toUpperCase(),asn:num(v("db_asn")),neighbor:v("db_nbr").toLowerCase(),ourIp:v("db_our").toLowerCase(),iface:v("db_if"),send:type==="Customer"?v("db_send"):"",max:num(v("db_max")),
-      dflt:type==="Transit"&&on("db_dflt"),accept:type==="Cache"?lines(v("db_accept")):[],bfd:on("db_bfd"),pre:type==="Peering"&&on("db_pre"),key:on("db_key"),on:on("db_on"),group:type==="Peering"?edit.group:""};
+      dflt:type==="Transit"&&on("db_dflt"),accept:type==="Cache"?lines(v("db_accept")):[],bfd:on("db_bfd"),pre:type==="Peering"&&on("db_pre"),ann:type!=="Customer"&&on("db_ann"),key:on("db_key"),on:on("db_on"),group:type==="Peering"?edit.group:""};
   }
   function sync(e){
     const id=e&&e.target.id;
-    if(edit.kind==="customer"){ if(id==="db_asn"&&!edit.id) q("#db_tag").value=suggestTag(q("#db_asn").value.trim()); }
-    else{ const t=q("#db_type").value; root.querySelectorAll("[data-for]").forEach(d=>d.style.display=d.dataset.for===t?"":"none");
+    if(edit.kind==="customer"){ if(id==="db_asn"&&!edit.id) q("#db_tag").value=suggestTag(q("#db_asn").value.trim()); q("#dbPrev").textContent=customerPolicy(read()); }
+    else{ const t=q("#db_type").value; root.querySelectorAll("[data-for]").forEach(d=>d.style.display=d.dataset.for===t?"":"none"); root.querySelectorAll("[data-not]").forEach(d=>d.style.display=d.dataset.not===t?"none":"");
       q("#dbNames").innerHTML=(t==="Customer"?C.filter(c=>c.active).map(c=>c.name):providers()).map(n=>`<option value="${E(n)}">`).join("");
       if(t==="Customer"&&(id==="db_name"||id==="db_type")){ const c=C.find(x=>x.name===q("#db_name").value.trim().toUpperCase()); if(c&&c.asn) q("#db_asn").value=c.asn; }
       q("#dbPreset").textContent=PRESET[t]+(t==="Customer"?" · "+(SEND_HELP[q("#db_send").value]||""):""); }
@@ -183,8 +253,13 @@ const DiaBgp=(()=>{
     const x=read(), cust=edit.kind==="customer", list=cust?LISTS.customers:LISTS.sessions, b=q("#dbSave"), old=edit.base;
     if(cust&&old&&old.name!==x.name&&S.some(s=>s.type==="Customer"&&s.name===old.name)){ alert(`${old.name} has connections. Keep its name, or remove those first.`); return; }
     if(!cust&&x.on&&!(old&&old.on)&&!confirm(`Turn on ${x.name} (${x.neighbor})?\n\nIt goes live when the next change control is approved.`)) return;
+    if(!cust&&x.ann&&!(old&&old.ann)&&!confirm(`Announce our routes to ${x.name} (${x.neighbor})?\n\nThey will send us traffic for our customers through ${x.router}. Do this only when that router can reach the customers. It takes effect when the next change control is approved.`)) return;
     b.disabled=true;
-    try{ await host.save(list,edit.id,cust?toC(x):toS(x)); close(true); await load(); }catch(e){ alert("Not saved: "+e.message); b.disabled=false; }
+    try{ const f=cust?toC(x):toS(x);
+      await host.save(list,edit.id,f).catch(e=>{ if(cust||!/Announce/.test(e.message)) throw e;     // the list has no Announce column yet
+        if(x.ann) throw new Error('the "Announce" column is missing from the DIA BGP Sessions list. An admin runs scripts/create_dia_bgp_lists.ps1 again to add it.');
+        const g={...f}; delete g.Announce; return host.save(list,edit.id,g); });
+      close(true); await load(); }catch(e){ alert("Not saved: "+e.message); b.disabled=false; }
   }
   async function remove(){
     const o=edit.base, cust=edit.kind==="customer"; if(!o) return;
@@ -216,13 +291,19 @@ const DiaBgp=(()=>{
       <div class="health" id="dbHealth"></div><div class="toolbar" id="dbPolBar" style="display:none"><span class="muted" style="font-size:12.5px;flex:1">How each customer's routes are announced. A single provider overrides "All transit" or "All peering".</span>
       <select id="dbTarget" style="padding:6px 9px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font-size:13px"></select></div><div id="dbBody" style="overflow:auto"></div>
       <div class="overlay" id="dbOverlay"><div class="modal"><h2 id="dbTitle"></h2><div class="body"><div id="dbForm"></div><div id="dbErr"></div></div>
-      <div class="foot"><button class="ghost danger" id="dbDelete">Delete</button><div style="display:flex;gap:10px"><button class="ghost" id="dbClose">Cancel</button><button class="primary" id="dbSave">Save</button></div></div></div></div>`;
+      <div class="foot"><button class="ghost danger" id="dbDelete">Delete</button><div style="display:flex;gap:10px"><button class="ghost" id="dbClose">Cancel</button><button class="primary" id="dbSave">Save</button></div></div></div></div>
+      <div class="overlay" id="dbView"><div class="modal"><h2 id="dbVTitle"></h2><div class="body" id="dbVBody"></div><div class="foot"><button class="ghost" id="dbVEdit">Edit</button><button class="primary" id="dbVClose">Close</button></div></div></div>`;
+    q("#dbVClose").onclick=()=>q("#dbView").classList.remove("open"); q("#dbView").onmousedown=e=>{ if(e.target===e.currentTarget) e.currentTarget.classList.remove("open"); };
     q("#dbSeg").onclick=e=>{ const b=e.target.closest("button[data-view]"); if(b){ host.route(b.dataset.view); show(root,b.dataset.view); } };
     q("#dbSearch").oninput=draw; q("#dbRefresh").onclick=load; q("#dbNew").onclick=()=>open(view==="customers"?"customer":"session",null);
     q("#dbCheck").onclick=()=>push("check"); q("#dbSubmit").onclick=()=>push("submit"); q("#dbTarget").onchange=draw;
-    q("#dbBody").onclick=e=>{ const b=e.target.closest("[data-es],[data-ec]"); if(!b) return; b.dataset.es?open("session",S.find(s=>s.id===b.dataset.es)):open("customer",C.find(c=>c.id===b.dataset.ec)); };
+    q("#dbBody").onclick=e=>{ const b=e.target.closest("[data-es],[data-ec],[data-vs],[data-vc]"); if(!b) return; if(b.dataset.vs) return viewSession(S.find(s=>s.id===b.dataset.vs)); if(b.dataset.vc) return viewCustomer(C.find(c=>c.id===b.dataset.vc)); b.dataset.es?open("session",S.find(s=>s.id===b.dataset.es)):open("customer",C.find(c=>c.id===b.dataset.ec)); };
     q("#dbBody").onchange=e=>{ if(e.target.dataset.pc) setPolicy(e.target); };
     const dirty=e=>{ if(edit){ edit.dirty=true; sync(e); } }; q("#dbForm").oninput=dirty; q("#dbForm").onchange=dirty;
+    q("#dbForm").onclick=e=>{ const b=e.target.closest("[data-rx],[data-ra],[data-rp]"); if(!b) return; const v=b.dataset.ra||b.dataset.rp, box=v&&q("#db_r"+v);
+      if(b.dataset.rx!==undefined) b.closest(".dbR").remove(); else if(b.dataset.ra){ box.insertAdjacentHTML("beforeend",rangeRow(+v,"")); box.lastElementChild.querySelector("input").focus(); }
+      else{ const t=prompt(`Paste IPv${v} ranges, separated by commas or spaces. Add "le 24" after a range to accept longer ones.`); if(!t) return; (t.match(/[^\s,;]+\/\d+(?:\s+le\s+\d+)?/g)||[]).forEach(p=>box.insertAdjacentHTML("beforeend",rangeRow(+v,p.replace(/\s+/g," ")))); }
+      edit.dirty=true; sync(); };
     q("#dbClose").onclick=()=>close(); q("#dbSave").onclick=save; q("#dbDelete").onclick=remove; q("#dbOverlay").onmousedown=e=>{ if(e.target===e.currentTarget) close(); };
   }
   function show(el,v){
@@ -232,6 +313,6 @@ const DiaBgp=(()=>{
     const keep=q("#dbTarget").value; q("#dbTarget").innerHTML=`<option value="">Add a single provider…</option>`+providers().map(n=>`<option${n===keep?" selected":""}>${E(n)}</option>`).join("");
     loaded?draw():load().then(()=>show(el));
   }
-  return {start(h){ host=h; }, show, close:()=>close(), test:{ipNum,net,prefixProblem,customerProblems,sessionProblems,suggestTag,fromC,fromS,routers:l=>{ ROUTERS=l; }}};
+  return {start(h){ host=h; }, show, close:()=>{ q("#dbView").classList.remove("open"); close(); }, test:{readConfig,policyFrom,rangesOn,customerPolicy,toS,ipNum,net,prefixProblem,customerProblems,sessionProblems,suggestTag,fromC,fromS,routers:l=>{ ROUTERS=l; }}};
 })();
 if(typeof module!=="undefined") module.exports=DiaBgp;
