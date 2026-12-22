@@ -7,7 +7,7 @@
 <title>Net Provisioner</title>
 <!--
   Net Provisioner — point-and-click network provisioning portal.
-  Public repo hosts this index.html and dia-bgp.js (the DIA BGP Configuration tab, its own program). Config below (clientId/tenant/siteId) are
+  Public repo hosts this index.html and dia-bgp.js (the DIA / BGP tab, its own program). Config below (clientId/tenant/siteId) are
   NON-secret identifiers, same as NetInventory; access is fully Entra-gated at sign-in.
   Data lives in SharePoint (via Graph, as the signed-in user). CVaaS is NEVER called
   from the browser — deploys run server-side via the connector.
@@ -242,7 +242,7 @@
       <button data-tab="localpatch" title="Local cross-connect: two sub-interfaces on one switch">Local Patch</button>
       <button data-tab="cpe" title="Base config for a replacement Ciena 3924/3922 (e.g. a failed Accedian)">CPE Base Config</button>
       <button data-tab="devcfg" title="Plan new core devices, IP plan and core links">Device Configurator</button>
-      <button data-tab="diabgp" title="Transit, peering, caches and customers on the DIA routers">DIA BGP Configuration</button>
+      <button data-tab="diabgp" title="Customers with or without BGP, peers, caches and transit on the DIA routers">DIA / BGP</button>
       <button data-tab="vrf" disabled title="Coming soon">VRF / L3VPN</button>
     </nav>
     <div class="spacer"></div>
@@ -682,7 +682,7 @@
 </div>
 <datalist id="dl_customers"></datalist>
 
-<script src="dia-bgp.js?v=1.26"></script>
+<script src="dia-bgp.js?v=1.27"></script>
 <script>
 /* ===== CONFIG (non-secret identifiers, same pattern as NetInventory) =====
    tenantId + siteId are the shared Engineering Priorities site (reused from NetInventory).
@@ -1565,7 +1565,7 @@ async function saveLP(deploy){
 async function ensureLpBuilt(){ if(LP_BUILT)return; await buildLpForm(); LP_BUILT=true; }
 /* ===== ROUTES ===== the URL hash keeps your place across refreshes (same idea as NetInventory):
    #/vpws  #/localpatch  #/cpe  #/devcfg[/<hostname>]  #/ipplan/<view>  #/corelinks  #/bgpmesh  #/config/<hostname>
-   #/diabgp[/customers|/policy|/runs]
+   #/diabgp[/customers|/peers|/caches|/transit|/policy|/runs]
    Hashes not starting with "#/" (MSAL's #code=...) are ignored; the last route survives a sign-in redirect. */
 const ROUTE_TABS=["vpws","localpatch","cpe","devcfg","ipplan","corelinks","bgpmesh","diabgp"];
 let _routeSuppress=false, DIA_VIEW="sessions";
