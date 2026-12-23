@@ -7,7 +7,7 @@
 <title>Net Provisioner</title>
 <!--
   Net Provisioner — point-and-click network provisioning portal.
-  Public repo hosts this index.html and dia-bgp.js (the DIA / BGP tab, its own program). Config below (clientId/tenant/siteId) are
+  Public repo hosts this index.html, dia-bgp.js (the DIA / BGP tab) and video.js (the Video tab), each its own program. Config below (clientId/tenant/siteId) are
   NON-secret identifiers, same as NetInventory; access is fully Entra-gated at sign-in.
   Data lives in SharePoint (via Graph, as the signed-in user). CVaaS is NEVER called
   from the browser — deploys run server-side via the connector.
@@ -243,6 +243,7 @@
       <button data-tab="cpe" title="Base config for a replacement Ciena 3924/3922 (e.g. a failed Accedian)">CPE Base Config</button>
       <button data-tab="devcfg" title="Plan new core devices, IP plan and core links">Device Configurator</button>
       <button data-tab="diabgp" title="Customers with or without BGP, peers, caches and transit on the DIA routers">DIA / BGP</button>
+      <button data-tab="video" title="Channels, who gets them, ports and the move to the new video switches">Video</button>
       <button data-tab="vrf" disabled title="Coming soon">VRF / L3VPN</button>
     </nav>
     <div class="spacer"></div>
@@ -387,6 +388,7 @@
       </div>
     </section>
     <section id="tab-diabgp" class="card" style="display:none"></section>
+    <section id="tab-video" class="card" style="display:none"></section>
     <section id="tab-corelinks" class="card" style="display:none">
       <div class="toolbar">
         <input id="coreSearch" type="search" placeholder="Search core links by device, interface, IP, subnet…"/>
@@ -683,6 +685,7 @@
 <datalist id="dl_customers"></datalist>
 
 <script src="dia-bgp.js?v=1.31"></script>
+<script src="video.js?v=1.32"></script>
 <script>
 /* ===== CONFIG (non-secret identifiers, same pattern as NetInventory) =====
    tenantId + siteId are the shared Engineering Priorities site (reused from NetInventory).
@@ -1566,9 +1569,10 @@ async function ensureLpBuilt(){ if(LP_BUILT)return; await buildLpForm(); LP_BUIL
 /* ===== ROUTES ===== the URL hash keeps your place across refreshes (same idea as NetInventory):
    #/vpws  #/localpatch  #/cpe  #/devcfg[/<hostname>]  #/ipplan/<view>  #/corelinks  #/bgpmesh  #/config/<hostname>
    #/diabgp[/customers|/peers|/caches|/transit|/policy|/communities|/runs]
+   #/video[/channels|/connections|/switches|/cutover]
    Hashes not starting with "#/" (MSAL's #code=...) are ignored; the last route survives a sign-in redirect. */
-const ROUTE_TABS=["vpws","localpatch","cpe","devcfg","ipplan","corelinks","bgpmesh","diabgp"];
-let _routeSuppress=false, DIA_VIEW="sessions";
+const ROUTE_TABS=["vpws","localpatch","cpe","devcfg","ipplan","corelinks","bgpmesh","diabgp","video"];
+let _routeSuppress=false, DIA_VIEW="sessions", VIDEO_VIEW="lineups";
 // the latest saved (redacted) config of one device: {text, pulled}, or null
 async function savedConfig(host){
   const id=await listId(SHAREPOINT_CONFIG.lists.ipConfigs), base=`/sites/${SHAREPOINT_CONFIG.siteId}/lists/${id}/items`;
@@ -1588,6 +1592,17 @@ function ensureDiaBgp(view){
     ports:async host=>{ const d=(await Data.devices()).find(x=>x.hostname===host); return d?Data.interfaces(d.serial):[]; }});
   DiaBgp.show(el,view);
 }
+/* Video is its own program too (video.js) */
+function ensureVideo(view){
+  const el=$("#tab-video");
+  if(typeof Video==="undefined"){ el.innerHTML=`<div class="muted" style="padding:24px">This tab didn't load. Reload the page; the other tabs still work.</div>`; return; }
+  const base=async l=>`/sites/${SHAREPOINT_CONFIG.siteId}/lists/${await listId(l)}/items`;
+  Video.start(window.VIDEO_DEMO||{esc, items:listItems, route:v=>{ VIDEO_VIEW=v; setRoute("#/video"+(v==="lineups"?"":"/"+v)); },
+    who:()=>{ try{ return String((msalInstance.getActiveAccount()||{}).username||"").split("@")[0]; }catch(e){ return ""; } },
+    save:async(l,id,f)=>graph(await base(l)+(id?`/${id}/fields`:""),{method:id?"PATCH":"POST",body:JSON.stringify(id?f:{fields:f})}),
+    remove:async(l,id)=>graph(await base(l)+"/"+id,{method:"DELETE"})});
+  Video.show(el,view);
+}
 function setRoute(h){
   try{ sessionStorage.setItem("np_route",h); }catch(e){}
   if(location.hash===h) return;
@@ -1599,6 +1614,7 @@ function parseRoute(h){
   if(t==="config"&&a) return {tab:"ipplan",view:"configs",config:a};
   if(!ROUTE_TABS.includes(t)) return {tab:"vpws"};
   if(t==="diabgp") DIA_VIEW=a||"sessions";
+  if(t==="video") VIDEO_VIEW=a||"lineups";
   return {tab:t,view:t==="ipplan"?a:"",device:t==="devcfg"?a:""};
 }
 async function applyRoute(r){
@@ -1623,6 +1639,7 @@ function switchTab(tab,fromRoute){
   if(tab==="devcfg"){ ensureDvLoaded(); }
   if(tab==="bgpmesh"){ ensureBmLoaded(); }
   if(tab==="diabgp"){ ensureDiaBgp(DIA_VIEW); }
+  if(tab==="video"){ ensureVideo(VIDEO_VIEW); }
 }
 function wireLp(){
   $("#lpNewBtn").onclick=async()=>{ await ensureLpBuilt(); openLpNew(); };
@@ -3677,6 +3694,7 @@ const POPUP_CLOSE={dvOverlay:"#dvClose",ptOverlay:"#ptClose",plOverlay:"#plCance
 function popupClose(ov){
   if(!ov||!ov.classList.contains("open")) return;
   if(ov.id==="dbOverlay"){ DiaBgp.close(); return; }
+  if(ov.id==="vdOverlay"){ Video.close(); return; }
   if(ov.id==="dvOverlay"&&DV_DIRTY&&!confirm("Close without saving this device?")) return;
   if(ov.id==="ptOverlay"&&PT_DIRTY&&!confirm("Close without saving these port changes?")) return;
   const b=POPUP_CLOSE[ov.id]&&$(POPUP_CLOSE[ov.id]);
