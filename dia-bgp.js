@@ -162,12 +162,23 @@ const DiaBgp=(()=>{
       C=c.map(fromC).sort((a,b)=>a.name.localeCompare(b.name)); S=s.map(fromS).sort((a,b)=>(TYPES.indexOf(a.type)-TYPES.indexOf(b.type))||a.name.localeCompare(b.name)||a.neighbor.localeCompare(b.neighbor)); }
     catch(e){ missing=/List not found/.test(e.message)?"The DIA BGP lists aren't in SharePoint yet. An admin runs scripts/create_dia_bgp_lists.ps1 once.":"Couldn't load: "+e.message; C=[]; S=[]; }
     if(!missing) try{ await loadLive(); }catch(e){ liveNote="Couldn't read the saved router configs"; }
-    try{ R=(await host.items(LISTS.runs)).filter(r=>/^DIA BGP/.test(r.Mode||"")).sort((a,b)=>String(b.Title).localeCompare(String(a.Title))); }catch(e){ R=[]; }
+    try{ const all=await host.items(LISTS.runs), w=all.find(r=>r.Mode==="DIA BGP waiting"); SNAP=w?JSON.parse(w.Detail):null; if(SNAP) SNAP.at=w.Title;
+      R=all.filter(r=>/^DIA BGP (check|submit)/.test(r.Mode||"")).sort((a,b)=>String(b.Title).localeCompare(String(a.Title))); }catch(e){ R=[]; SNAP=null; }
     draw();
   }
-  const lastSubmit=()=>{ const r=R.find(x=>x.Mode==="DIA BGP submit"&&/^(Submitted|No change)/.test(x.Result||"")); return r?Date.parse(r.Title):0; };
   const placed=()=>S.filter(s=>s.router||!s.from), waiting=()=>S.filter(s=>!s.router&&s.from);       // on Arista, still on a Juniper
-  const pending=()=>{ const t=lastSubmit(); return t?C.concat(placed()).filter(x=>Date.parse(x.mod)>t):[]; };
+  /* What differs from Core Config. SNAP is the server's last comparison: "live" has the edit time of every row that matched, so a
+     row edited since is waiting too. null = never compared. Keys: c<id> customer, s<id> connection, x… gone from the lists. */
+  let SNAP=null;
+  function changes(){
+    if(!SNAP) return null;
+    const same=(a,b)=>!!a&&!!b&&Date.parse(a)===Date.parse(b), known=SNAP.waiting||[], live=SNAP.live||{};
+    const out=C.map(x=>["c"+x.id,x,"Customer"]).concat(placed().map(x=>["s"+x.id,x,x.type==="Customer"?"Customer connection":x.type])).filter(([k,x])=>!same(live[k],x.mod)).map(([key,x,what])=>{
+      const w=known.find(k=>k.key===key), bad=what==="Customer"?customerProblems(x,C):sessionProblems(x,S,C);
+      return {key,what,kind:w?w.kind:live[key]===undefined?"new":"changed",name:x.name,at:x.neighbor||x.ourIp||"",router:x.router||"",text:w&&same(w.mod,x.mod)?w.text:live[key]===undefined&&(!w||w.kind==="new")?"":"Edited since the last comparison",by:x.by,mod:x.mod,bad,customer:x.type==="Customer"?x.name:""}; });
+    return out.concat(known.filter(w=>w.key[0]==="x").map(w=>({key:w.key,what:"",kind:"removed",name:w.name,at:"",router:w.router,text:"",by:"",mod:"",bad:[],customer:""})));
+  }
+  const goneSince=()=>{ if(!SNAP) return 0; const have=new Set(C.map(x=>"c"+x.id).concat(placed().map(x=>"s"+x.id))); return Object.keys(SNAP.live||{}).filter(k=>!have.has(k)).length; };
 
   /* ---- what the routers have now, read from the latest saved configs ---- */
   let LIVE={}, liveNote="";
@@ -266,9 +277,9 @@ const DiaBgp=(()=>{
     q("#dbNew").style.display=type||view==="customers"?"":"none"; q("#dbNew").textContent=view==="customers"?"+ New BGP customer":"+ New "+(NOUN[type]||"");
     const here=S.filter(s=>s.type===type), left=here.filter(s=>!s.router&&s.from).length; q("#dbWhere").style.display=type&&left?"":"none";
     q("#dbWhere").innerHTML=[["arista",`On Arista (${here.length-left})`],["juniper",`Still on a Juniper (${left})`]].map(([k,t])=>`<button data-where="${k}" class="${where===k?"active":""}">${t}</button>`).join("");
-    const bad=C.reduce((n,c)=>n+(customerProblems(c,C).length?1:0),0)+S.reduce((n,s)=>n+(sessionProblems(s,S,C).length?1:0),0), p=pending();
-    q("#dbHealth").innerHTML=missing?`<span class="chip warn"><span>${E(missing)}</span></span>`:chip("BGP customers",C.length)+chip("Connections on Arista",placed().length)+chip("No shut",S.filter(s=>s.on).length,"ok")+(n?chip("Still on the Junipers",n):"")+(bad?chip("Need fixing",bad,"warn"):"")+(p.length?chip("Changed since the last change control",p.length,"pend"):"")+(liveNote?`<span class="muted" style="font-size:12px;align-self:center">${E(liveNote)}</span>`:"");
-    q("#dbCheck").disabled=q("#dbSubmit").disabled=!!missing||bad>0;
+    const bad=C.reduce((n,c)=>n+(customerProblems(c,C).length?1:0),0)+S.reduce((n,s)=>n+(sessionProblems(s,S,C).length?1:0),0), p=changes();
+    q("#dbHealth").innerHTML=missing?`<span class="chip warn"><span>${E(missing)}</span></span>`:chip("BGP customers",C.length)+chip("Connections on Arista",placed().length)+chip("No shut",S.filter(s=>s.on).length,"ok")+(n?chip("Still on the Junipers",n):"")+(bad?chip("Need fixing",bad,"warn"):"")+(p&&p.length?chip("Waiting to be sent",p.length,"pend"):"")+(liveNote?`<span class="muted" style="font-size:12px;align-self:center">${E(liveNote)}</span>`:"");
+    q("#dbSubmit").disabled=!!missing; q("#dbSubmit").textContent="Review changes"+(p?` (${p.length})`:"");
     const t=(q("#dbSearch").value||"").trim().toLowerCase(), hit=(...x)=>!t||x.join(" ").toLowerCase().includes(t);
     (TABS[view]?drawSessions:{customers:drawCustomers,policy:polBy==="customer"?drawPolicy:drawPolicyBy,communities:drawCommunities,runs:drawRuns}[view])(hit);
   }
@@ -489,28 +500,51 @@ const DiaBgp=(()=>{
     try{ await host.save(LISTS.customers,c.id,{LocalPref:v,LastEditor:host.who()}); c.pref=v; c.mod=new Date().toISOString(); }catch(e){ alert("Not saved: "+e.message); }
     draw();
   }
-  async function push(mode){
-    const p=pending(), who=host.who(), list=p.slice(0,12).map(x=>`• ${x.name}${x.neighbor?" "+x.neighbor:""}${x.by?" ("+x.by+")":""}`).join("\n");
-    if(mode==="submit"&&!confirm(`Create a change control for the DIA routers?\n\n${p.length?`It includes everyone's changes since the last one:\n${list}${p.length>12?`\n…and ${p.length-12} more`:""}`:"It includes every customer and connection as listed here."}\n\nNothing reaches a router until someone approves it in CloudVision.`)) return;
-    try{ await host.queue("dia bgp "+mode,"dia:"+mode+(who?":by="+who:"")); R.unshift({Title:new Date().toISOString(),Mode:"DIA BGP "+mode,Result:"Requested",RequestedBy:who,Detail:"Takes a few minutes. Press Refresh to see the result."}); view="runs"; host.route(view); show(root,view); }
+  /* ---- choose what to send: nothing is ticked until someone ticks it ---- */
+  function review(){
+    const p=changes(), gone=goneSince(), when=x=>x?new Date(x).toLocaleString():"";
+    q("#dbPBody").innerHTML=(!p?`<p style="margin:0">These lists haven't been compared with Core Config yet. Press <b>Compare again</b>, wait a minute or two, then press Refresh.</p>`
+      :!p.length?`<p style="margin:0">Nothing is waiting. Everything here matches what was last sent.</p>`
+      :`<p class="muted" style="margin:0 0 12px;font-size:13px">Tick what should go into the change control. Everything else stays as it is.</p><div style="overflow:auto"><table><thead><tr><th><input type="checkbox" id="dbPAll" aria-label="Tick everything"/></th><th>What</th><th>Name</th><th>Router</th><th>Change</th><th>By</th></tr></thead><tbody>`
+        +p.map((x,i)=>`<tr><td><input type="checkbox" id="dbP${i}" data-pk="${E(x.key)}"${x.bad.length?" disabled":""}/></td><td>${E(x.what)}</td><td><label for="dbP${i}"><b>${E(x.name)}</b>${x.at?`<br><span class="muted">${E(x.at)}</span>`:""}</label></td><td>${E(x.router)||"—"}</td><td style="white-space:normal;min-width:220px">${E({new:"New",removed:"Removed",changed:"Changed"}[x.kind]||x.kind)}${x.text?": "+E(x.text):""}${x.bad.length?`<br><span style="color:var(--warning)">Fix first: ${E(x.bad.join("; "))}</span>`:""}</td><td class="muted">${E(x.by)}${x.mod?`<br>${E(when(x.mod))}`:""}</td></tr>`).join("")+`</tbody></table></div>`)
+      +(gone?`<p class="muted" style="margin:12px 0 0;font-size:13px">${gone} deleted since the last comparison. Press Compare again to be able to send that.</p>`:"")
+      +(SNAP?`<p class="muted" style="margin:12px 0 0;font-size:12.5px">Compared with Core Config ${E(when(SNAP.at))}.</p>`:"");
+    chosen(); q("#dbPick").classList.add("open");
+  }
+  const ticked=()=>[...root.querySelectorAll("#dbPBody [data-pk]")].filter(x=>x.checked).map(x=>x.dataset.pk);
+  function chosen(e){
+    const boxes=[...root.querySelectorAll("#dbPBody [data-pk]")], all=q("#dbPAll");
+    if(e&&e.target.id==="dbPAll") boxes.forEach(x=>{ if(!x.disabled) x.checked=all.checked; });
+    // a connection can't go without its new customer
+    const p=changes()||[]; p.filter(x=>x.customer&&ticked().includes(x.key)).forEach(x=>{ const c=p.find(y=>y.what==="Customer"&&y.kind==="new"&&y.name===x.customer), b=c&&boxes.find(y=>y.dataset.pk===c.key); if(b&&!b.disabled) b.checked=true; });
+    const n=ticked().length; if(all) all.checked=n>0&&n===boxes.filter(x=>!x.disabled).length;
+    q("#dbPCheck").disabled=q("#dbPSend").disabled=!n; q("#dbPSend").textContent=n?`Create change control (${n})`:"Create change control";
+  }
+  async function push(mode,only){
+    const who=host.who(), req="dia:"+mode+(who?":by="+who:"")+(only.length?":only="+only.join("."):"");
+    if(req.length>250){ alert("That's too many at once for one request. Send them in two parts."); return; }
+    q("#dbPick").classList.remove("open");
+    try{ await host.queue("dia bgp "+mode,req); R.unshift({Title:new Date().toISOString(),Mode:"DIA BGP "+mode,Result:"Requested",RequestedBy:who,Detail:"Takes a few minutes. Press Refresh to see the result."}); view="runs"; host.route(view); show(root,view); }
     catch(e){ alert("Couldn't send the request: "+e.message); }
   }
   function build(){
     root.innerHTML=`<div class="toolbar" style="flex-wrap:wrap"><input id="dbSearch" style="flex:1 1 240px" type="search" placeholder="Search customer, provider, AS, address, circuit…"/>
       <div class="seg" id="dbSeg" style="white-space:nowrap;max-width:100%;overflow-x:auto"><button data-view="customers">Customers</button><button data-view="sessions">Customer connections</button><button data-view="peers">Peers</button><button data-view="caches">Caches</button><button data-view="transit">Transit</button><button data-view="policy">Policy manipulation</button><button data-view="communities">Communities</button><button data-view="runs">Submissions</button></div>
       <button class="ghost" id="dbRefresh">Refresh</button><button class="ghost" id="dbNew" style="white-space:nowrap"></button>
-      <button class="ghost" id="dbCheck" title="Build and check everything without touching CloudVision">Check</button><button class="primary" style="white-space:nowrap" id="dbSubmit" title="Build, check and create a change control; it waits for approval in CloudVision">Submit change control</button></div>
+      <button class="primary" style="white-space:nowrap" id="dbSubmit" title="See what is waiting and choose what to check or send">Review changes</button></div>
       <div class="health" id="dbHealth"></div><div class="seg" id="dbWhere" style="display:none;margin:0 16px 12px;white-space:nowrap"></div><div class="toolbar" id="dbPolBar" style="display:none;flex-wrap:wrap"><div class="seg" id="dbBy" style="white-space:nowrap"><button data-by="customer">By customer</button><button data-by="connection">By connection</button></div><span class="muted" id="dbPolNote" style="font-size:12.5px;flex:1 1 260px"></span>
       <select id="dbTarget" style="padding:6px 9px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font-size:13px"></select></div><div id="dbBody" style="overflow:auto"></div>
       <div class="overlay" id="dbOverlay"><div class="modal"><h2 id="dbTitle"></h2><div class="body"><div id="dbForm"></div><div id="dbErr"></div></div>
       <div class="foot"><button class="ghost danger" id="dbDelete">Delete</button><div style="display:flex;gap:10px"><button class="ghost" id="dbClose">Cancel</button><button class="primary" id="dbSave">Save</button></div></div></div></div>
-      <div class="overlay" id="dbView"><div class="modal"><h2 id="dbVTitle"></h2><div class="body" id="dbVBody"></div><div class="foot"><button class="ghost" id="dbVEdit">Edit</button><button class="primary" id="dbVClose">Close</button></div></div></div>`;
+      <div class="overlay" id="dbView"><div class="modal"><h2 id="dbVTitle"></h2><div class="body" id="dbVBody"></div><div class="foot"><button class="ghost" id="dbVEdit">Edit</button><button class="primary" id="dbVClose">Close</button></div></div></div>
+      <div class="overlay" id="dbPick"><div class="modal wide" style="max-width:1100px"><h2>Changes waiting to be sent</h2><div class="body" id="dbPBody"></div><div class="foot" style="flex-wrap:wrap"><button class="ghost" id="dbPAgain" title="Compare the lists with Core Config again; nothing is sent">Compare again</button><div style="display:flex;gap:10px;flex-wrap:wrap"><button class="ghost" id="dbPClose">Cancel</button><button class="ghost" id="dbPCheck" title="Build and check the ticked changes without touching CloudVision">Check only</button><button class="primary" id="dbPSend" title="It waits for approval in CloudVision; nothing reaches a router before that">Create change control</button></div></div></div></div>`;
     q("#dbVClose").onclick=()=>q("#dbView").classList.remove("open"); q("#dbView").onmousedown=e=>{ if(e.target===e.currentTarget) e.currentTarget.classList.remove("open"); };
     q("#dbSeg").onclick=e=>{ const b=e.target.closest("button[data-view]"); if(b){ host.route(b.dataset.view); show(root,b.dataset.view); } };
     q("#dbWhere").onclick=e=>{ const b=e.target.closest("button[data-where]"); if(b){ where=b.dataset.where; draw(); } };
     q("#dbBy").onclick=e=>{ const b=e.target.closest("button[data-by]"); if(b){ polBy=b.dataset.by; show(root,"policy"); } };
     q("#dbSearch").oninput=draw; q("#dbRefresh").onclick=load; q("#dbNew").onclick=()=>open(view==="customers"?"customer":"session",null);
-    q("#dbCheck").onclick=()=>push("check"); q("#dbSubmit").onclick=()=>push("submit"); q("#dbTarget").onchange=draw;
+    q("#dbSubmit").onclick=review; q("#dbPClose").onclick=()=>q("#dbPick").classList.remove("open"); q("#dbPBody").onchange=chosen; q("#dbPAgain").onclick=()=>push("check",[]); q("#dbPCheck").onclick=()=>push("check",ticked()); q("#dbPSend").onclick=()=>push("submit",ticked());
+    q("#dbPick").onmousedown=e=>{ if(e.target===e.currentTarget) e.currentTarget.classList.remove("open"); }; q("#dbTarget").onchange=draw;
     q("#dbBody").onclick=e=>{ const b=e.target.closest("[data-es],[data-ec],[data-vs],[data-vc]"); if(!b) return; if(b.dataset.vs) return viewSession(S.find(s=>s.id===b.dataset.vs)); if(b.dataset.vc) return viewCustomer(C.find(c=>c.id===b.dataset.vc)); b.dataset.es?open("session",S.find(s=>s.id===b.dataset.es),b.dataset.at):open("customer",C.find(c=>c.id===b.dataset.ec)); };
     q("#dbBody").onchange=e=>{ const d=e.target.dataset; if(d.pc) setPolicy(e.target); else if(d.ps) setSession(e.target); else if(d.cp) setCustomerPref(e.target); };
     const dirty=e=>{ if(edit){ edit.dirty=true; sync(e); } }; q("#dbForm").oninput=dirty; q("#dbForm").onchange=dirty;
@@ -533,6 +567,6 @@ const DiaBgp=(()=>{
     const keep=q("#dbTarget").value; q("#dbTarget").innerHTML=`<option value="">Add a single provider…</option>`+providers().map(n=>`<option${n===keep?" selected":""}>${E(n)}</option>`).join("");
     loaded?draw():load().then(()=>show(el));
   }
-  return {start(h){ host=h; }, show, close:()=>{ q("#dbView").classList.remove("open"); close(); }, test:{neighborConfig,portList,community,timers,seal,sealKey:k=>{ SEALING=k; },prefPick,prefs,setData:(c,l)=>{ C=c; S=l; },ports:(r,l)=>{ PORTS[r]=l; },portConfig,readConfig,live:l=>{ LIVE=l; },policyFrom,rangesOn,customerPolicy,toS,ipNum,net,prefixProblem,customerProblems,sessionProblems,suggestTag,fromC,fromS,routers:l=>{ ROUTERS=l; }}};
+  return {start(h){ host=h; }, show, close:()=>{ q("#dbView").classList.remove("open"); q("#dbPick").classList.remove("open"); close(); }, test:{neighborConfig,portList,community,timers,seal,sealKey:k=>{ SEALING=k; },prefPick,prefs,setData:(c,l)=>{ C=c; S=l; },ports:(r,l)=>{ PORTS[r]=l; },portConfig,readConfig,live:l=>{ LIVE=l; },policyFrom,rangesOn,customerPolicy,toS,ipNum,net,prefixProblem,customerProblems,sessionProblems,suggestTag,fromC,fromS,routers:l=>{ ROUTERS=l; }}};
 })();
 if(typeof module!=="undefined") module.exports=DiaBgp;
