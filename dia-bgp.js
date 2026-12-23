@@ -20,7 +20,7 @@ const DiaBgp=(()=>{
   const BELOW={Customer:99,Cache:29,Peering:19,Transit:8};               // 9 is a default route from transit
   /* the public half of the key pair made by Core Config tools/setup_bgp_keys.sh. A password is encrypted here, before it is
      saved, and only the push to CloudVision can open it. Empty = not set up yet, and no password can be saved. */
-  const SEAL_KEY="";
+  const SEAL_KEY="MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqiNO2ADCNbiSTuDu1+UYM+ITKeRWTpjFvxKlfnmLJ50RZjSSP+j99sy5UncUaWPgwP9kJwfPcJYFnFnSBeNGEv3uvHmvAsrN+fwK7RGqo272JCe0PIk84gbTVE5WVIq/t/b5KGjT1ZbCu7F/n6so9UACu5dYsP+pEh9Ku+eNRiDzzaQh5dX0pUn6qyrSoEg4iSzEAScCPe2hqfP06Ovrv4By8j8m2ql65UPK9bU3vDHcEDeb5R/y/ZQJUxJS+TXU6r6zFOMOoLDGJ+2N+8DfZbB9a9RusZesdgtgHUBPvcN9M9fpqVMC9b3hoy8rUB9F0PAVJ9Z5x9VPYX1Fz579vRvR9PdFKsaZZ7Rz8CU+6+9Q7k8voetYpQVXMglokqOqUwAIA22vWqDE3pZ3QcIJ3RwToeEGtVcEP7BM40gsAcY8qdm3g2uB5LMJOIG/tLAhRq1YArHTqsNo30NpwLAGYYaC/stk+ySXRgBKr8ZBimI5/mIyumuihLu0UPy+mLHnAgMBAAE=";
   const PRESET={Transit:"Tagged transit",Peering:"Tagged peering · never accepts a customer: not their ranges, and not a route with a customer's AS in it",Cache:"Tagged cache · the same rules as a peer: never accepts a customer's ranges, or a route with a customer's AS in it",Customer:"Tagged customer + this customer's own community · accepts only its prefixes"};
   const LISTS={customers:"DIA BGP Customers",sessions:"DIA BGP Sessions",runs:"Provisioning Runs",devices:"Core Devices"};
   const yes=v=>v===true||/^yes$/i.test(String(v||""));
