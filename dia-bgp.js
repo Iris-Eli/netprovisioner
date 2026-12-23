@@ -68,6 +68,10 @@ const DiaBgp=(()=>{
   /* 300/300/3, or the line as it stands on a router: interval 300 min-rx 300 multiplier 3 */
   const timers=t=>{ const n=(String(t||"").match(/\d+/g)||[]).map(Number); return n.length===3?n.join("/"):String(t||"").trim(); };
   const timersBad=t=>{ if(!t) return false; const n=/^\d+\/\d+\/\d+$/.test(t)?t.split("/").map(Number):[]; return !(n.length===3&&n[0]>=50&&n[0]<=60000&&n[1]>=50&&n[1]<=60000&&n[2]>=3&&n[2]<=50); };
+  /* what the shared inbound policy does (dia_bgp/render.py), shown next to the choice */
+  const NEVER="Standard policy, always on: refuses private and reserved ranges, anything smaller than /24 (IPv6 /48) and our own space";
+  const STANDARD={Peering:NEVER+". Also refuses every customer's ranges, and any route with a customer's AS in it.",Cache:NEVER+". Also refuses every customer's ranges, and any route with a customer's AS in it.",Transit:NEVER+". Customers' ranges are accepted here as the backup path."};
+  const custRanges=c=>c.v4.concat(c.v6), sameList=(a,b)=>a.length===b.length&&[...a].sort().join()===[...b].sort().join();
   const KINDS={CUSTOMERS:"Every customer",CACHES:"Caches",PEERINGS:"Peering",TRANSIT:"Transit"};
   /* a community to hold back, as typed: a customer, a route type or a number. Returns how it is saved, or "" */
   function community(t){ t=String(t||"").trim(); const u=t.toUpperCase().replace(/^CUST_/,""), k=Object.keys(KINDS).find(x=>x===u||KINDS[x].toUpperCase()===u); if(k) return k;
@@ -119,6 +123,7 @@ const DiaBgp=(()=>{
       if(!c) bad.push("Choose a customer from the Customers tab"); else{ if(!c.active) bad.push(`${c.name} is "Community only": make it active first`);
         if(c.asn!==s.asn) bad.push(`${c.name} is AS ${c.asn}`); if(a&&s.on&&!(a.v===4?c.v4:c.v6).length) bad.push(`${c.name} has no IPv${a.v} prefixes, so nothing would be accepted`); }
       if(!SENDS.includes(s.send)) bad.push("Choose what we send"); }
+    if(s.acceptOnly&&!s.accept.length) bad.push("List the ranges to accept, or choose everything the standard policy allows");
     if((s.type==="Cache"||s.type==="Peering")&&a) s.accept.forEach(p=>{ const e=prefixProblem(p,a.v); if(e) bad.push(e); });
     if(s.pw&&!/^[!-~]{1,80}$/.test(s.pw)) bad.push("BGP password: 1 to 80 characters, no spaces");
     if(s.key&&!s.pw&&s.sealed&&s.sealedFor&&s.sealedFor!==s.neighbor) bad.push("Their address changed: enter the BGP password again");
@@ -299,15 +304,16 @@ const DiaBgp=(()=>{
       +(rows.length?rows.map(c=>`<tr><td><b>${E(c.name)}</b></td><td>11758:${E(c.community)}</td><td>${prefSelect("Customer",c.pref,`data-cp="${E(c.id)}"`)}</td>${cols.map(t=>cell(c,t)).join("")}</tr>`).join(""):empty(3+cols.length,"No customers match."))+`</tbody></table>`;
   }
   const prefSelect=(type,v,attr)=>{ const k=prefPick(type,v); return `<select ${SEL} aria-label="Preference" ${attr}>${opts(prefs(type).map(([x,t])=>[x,x==="other"&&k==="other"?`Set to ${v}`:t]),k)}${k==="other"?'<option value="new">Type a number…</option>':""}</select>`; };
+  const accepts=s=>{ const n=k=>`${k} range${k===1?"":"s"}`; if(s.type!=="Customer") return s.accept.length?n(s.accept.length)+" only":"Standard"; const c=C.find(x=>x.name===s.name); return c?n(custRanges(c).length):"no customer"; };
   /* the same settings as the forms, for every BGP connection on a router, in one table */
   function drawPolicyBy(hit){
     const rows=S.filter(s=>s.bgp&&s.router&&hit(s.name,s.neighbor,s.router,s.type,s.asn,s.block.map(blockLabel).join(" ")));
-    q("#dbBody").innerHTML=`<table><thead><tr><th>Connection</th><th>Router</th><th>BGP session</th><th>We announce</th><th>Prepend</th><th>Preference</th><th>Held back</th><th></th></tr></thead><tbody>`
+    q("#dbBody").innerHTML=`<table><thead><tr><th>Connection</th><th>Router</th><th>BGP session</th><th>We announce</th><th>Prepend</th><th>Preference</th><th>We accept</th><th>Held back</th><th></th></tr></thead><tbody>`
       +(rows.length?rows.map(s=>{ const cust=s.type==="Customer", at=(k,l)=>`${SEL} aria-label="${E(l+" of "+s.name)}" data-ps="${E(s.id)}" data-k="${k}"`;
         return `<tr><td><b>${E(s.name)}</b><br><span class="muted">${E(cust?"Customer":NOUN[s.type][0].toUpperCase()+NOUN[s.type].slice(1).replace(" connection",""))} · ${E(s.neighbor)}</span></td><td>${E(s.router)}</td>
         <td><select ${at("on","BGP session")}>${opts([["1","no shut"],["","shut"]],s.on?"1":"")}</select></td><td><select ${at(cust?"send":"ann","Announcement")}>${opts(cust?SENDS:ANN,cust?s.send:s.ann)}</select></td>
         <td><select ${at("pre","Prepend")}>${opts(TIMES_OPT,s.pre)}</select></td><td>${cust?`<span class="muted">set on the customer</span>`:prefSelect(s.type,s.pref,`data-ps="${E(s.id)}" data-k="pref"`)}</td>
-        <td>${s.block.map(b=>E(blockLabel(b))).join("<br>")||"—"}</td><td style="white-space:nowrap">${issue(sessionProblems(s,S,C))} <button class="ghost" data-es="${E(s.id)}" data-at="hold">Hold back…</button></td></tr>`; }).join(""):empty(8,"No connections match."))+`</tbody></table>`;
+        <td><button class="ghost" data-es="${E(s.id)}" data-at="accept">${E(accepts(s))}</button></td><td>${s.block.map(b=>E(blockLabel(b))).join("<br>")||"—"}</td><td style="white-space:nowrap">${issue(sessionProblems(s,S,C))} <button class="ghost" data-es="${E(s.id)}" data-at="hold">Hold back…</button></td></tr>`; }).join(""):empty(9,"No connections match."))+`</tbody></table>`;
   }
   /* every community we use, and what it does. The router side is dia_bgp/render.py and internet_policy.yml in Core Config. */
   const SHEET=[
@@ -352,7 +358,7 @@ const DiaBgp=(()=>{
   const fld=(id,l,h,w)=>`<div class="field" style="${w?"grid-column:1/-1":""}"><label for="${id}">${l}</label>${h}</div>`;
   const inp=(id,v,ph)=>`<input id="${id}" value="${E(v==null?"":v)}" placeholder="${E(ph||"")}"/>`;
   const sel=(id,o,v)=>`<select id="${id}">${o.map(x=>`<option${x===v?" selected":""}>${E(x)}</option>`).join("")}</select>`;
-  const area=(id,v,ph)=>`<textarea id="${id}" rows="6" placeholder="${E(ph)}" style="padding:9px 11px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font:13px ui-monospace,monospace">${E(v.join("\n"))}</textarea>`;
+  const area=(id,v,ph,rows)=>`<textarea id="${id}" rows="${rows||6}" placeholder="${E(ph)}" style="padding:9px 11px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-tertiary);color:var(--text-primary);font:13px ui-monospace,monospace">${E(v.join("\n"))}</textarea>`;
   const rangeRow=(v,p)=>{ const m=/^(\S*?)(?:\/(\d+))?(?: le (\d+))?$/.exec(p||"")||["",p,"",""], base=m[2]?`${m[1]}/${m[2]}`:m[1];
     return `<div class="dbR" style="display:flex;gap:8px;align-items:center;margin:0 0 6px"><input class="dbP" aria-label="IPv${v} range" value="${E(base)}" placeholder="${v===4?"203.0.113.0/24":"2001:db8::/32"}" style="flex:1 1 200px;font-family:ui-monospace,monospace"/><span class="muted" style="font-size:12.5px;white-space:nowrap">down to /</span><input class="dbL" aria-label="Longest prefix accepted" value="${E(m[3]||"")}" placeholder="same" inputmode="numeric" style="width:70px;flex:none"/><button type="button" class="ghost" data-rx title="Remove this range">Remove</button></div>`; };
   const ranges=(v,list)=>`<div class="field" style="grid-column:1/-1"><label>IPv${v} ranges we accept</label><div id="db_r${v}">${list.map(p=>rangeRow(v,p)).join("")}</div><div><button type="button" class="ghost" data-ra="${v}">+ Add IPv${v} range</button> <button type="button" class="ghost" data-rp="${v}">Paste a list</button></div></div>`;
@@ -387,25 +393,31 @@ const DiaBgp=(()=>{
         +fld("db_if","Port · link · state · description",`<select id="db_if"></select>`,1)+fld("db_tag2","VLANs",pick("db_tag2",TAGS,s.inner?"two":s.vlan?"one":"none"))
         +`<div class="field" data-tag="one"><label for="db_sub">Subinterface</label>${inp("db_sub",s.vlan?s.subif||s.vlan:null,"e.g. 100")}</div><div class="field" data-tag="one"><label for="db_vlan"><span id="db_vlanL">VLAN</span></label>${inp("db_vlan",s.vlan,"same as the subinterface")}</div><div class="field" data-tag="two"><label for="db_inner">Inner VLAN</label>${inp("db_inner",s.inner)}</div>`
         +fld("db_our","Our address / length"+(them?` (${them})`:""),inp("db_our",s.ourIp,cust?"":"empty if the port is already set up"))+fld("db_nbr","Their address",inp("db_nbr",s.neighbor))+`<div class="field" data-portstate><label for="db_port">Port state</label>${pick("db_port",shut,(s.bgp?s.portUp:s.on)?"1":"")}</div></div>`
-        +fld("db_routed","Ranges routed to them, one per line (static routes to their address)",area("db_routed",s.routed,""),1)
+        +box("db_rt","Static routes to them (ranges behind their address)",s.routed.length)+`<div class="field" id="db_rtBox"><label for="db_routed">Ranges routed to them, one per line</label>${area("db_routed",s.routed,"",3)}</div>`
         +`<div data-bgp>`+head("BGP")+`<div ${GRID}>`+fld("db_on","BGP session",pick("db_on",shut,s.on?"1":""))+fld("db_asn","Their AS number",inp("db_asn",s.asn))+fld("db_max","Route limit",inp("db_max",s.max,s.group?"from the exchange group":"e.g. 100"))+fld("db_hops","Multihop (only if not directly connected)",inp("db_hops",s.hops,"empty = direct"))+`</div>`
         +box("db_bfd","BFD",s.bfd)+`<div class="field" id="db_bfdBox"><label for="db_bfdT">BFD timers: interval / receive / multiplier</label>${inp("db_bfdT",s.bfdT,"empty = router default. Paste 300/300/3 or: interval 300 min-rx 300 multiplier 3")}</div>`
         +box("db_key","Uses a BGP password",s.key)+`<div class="field" id="db_keyBox"><label for="db_pw">BGP password</label><input id="db_pw" type="password" autocomplete="new-password" data-1p-ignore placeholder="${s.sealed?"Saved, encrypted. Paste a new one to replace it":"Paste it here"}"${SEALING?"":" disabled"}/><span class="muted" style="font-size:12px">${SEALING?"Encrypted in this browser before it is saved. Nobody can read it back here.":"Not set up yet: an admin runs tools/setup_bgp_keys.sh in Core Config once."}</span></div>`
         +head("Policy")+`<div ${GRID}>`+(cust?fld("db_send","We send",sel("db_send",SENDS,s.send||"Small partial and default")):fld("db_ann","We announce",sel("db_ann",ANN,s.ann)))+fld("db_pre","Prepend our AS",pick("db_pre",TIMES_OPT,s.pre))+(cust?"":prefFields(s.type,s.pref))+`</div>`
         +(s.type==="Transit"?box("db_dflt","Accept a default route from them (1 below their normal preference)",s.dflt):"")
         +`<div class="field" id="db_hold"><label for="db_holdIn">Don't announce to them (checked before anything is announced)</label><div id="db_holdL" style="display:flex;flex-wrap:wrap;gap:6px;margin:0 0 6px">${s.block.map(holdRow).join("")}</div><div style="display:flex;gap:8px"><input id="db_holdIn" list="db_holdO" placeholder="${cust?"Customer, Caches, Peering, Transit or a number like 11758:123":"Customer, or a number like 11758:123"}" style="flex:1 1 200px"/><button type="button" class="ghost" data-ha>Add</button></div><datalist id="db_holdO">${(cust?Object.entries(KINDS).map(([k,t])=>[t,k==="CUSTOMERS"?"65000:4000":k==="CACHES"?"65000:2000":k==="PEERINGS"?"65000:3000":"65000:1000"]):[]).concat(C.map(c=>[c.name,"11758:"+c.community])).map(([n,x])=>`<option value="${E(n)}">${E(x)}</option>`).join("")}</datalist></div>`
-        +(s.type==="Cache"||s.type==="Peering"?fld("db_accept","Accept only these ranges, one per line (empty = everything the normal rules allow)",area("db_accept",s.accept,""),1):"")+`</div>`
+        +head("What we accept from them")+(cust?`<div class="field"><label for="db_cacc">Ranges, IPv4 and IPv6, one per line. "le 24" also accepts smaller pieces down to /24</label>${area("db_cacc",[],"Choose the customer first",5)}<span class="muted" id="db_caccN" style="font-size:12px"></span></div>`
+          :(s.type==="Transit"?"":fld("db_accm","We accept",pick("db_accm",[["","Everything the standard policy allows"],["only","Only these ranges"]],s.accept.length?"only":""))+`<div class="field" id="db_accBox"><label for="db_accept">Accept only these ranges, one per line</label>${area("db_accept",s.accept,"",4)}</div>`)+`<div class="muted" style="font-size:12.5px">${E(STANDARD[s.type])}</div>`)+`</div>`
         +`<div class="muted" id="dbPreset" style="font-size:12.5px;margin-top:10px"></div><details id="dbPrevBox"><summary style="cursor:pointer;font-size:13px">Config these settings become</summary><pre id="dbPrev" style="${PRE}"></pre></details>`;
       edit.group=s.group; edit.type=s.type; edit.vlanTouched=!!s.vlan&&!!s.subif&&s.subif!==s.vlan; fillPorts(s.iface); }
-    sync(); q("#dbOverlay").classList.add("open"); if(at==="hold"&&q("#db_hold")){ q("#db_hold").scrollIntoView({block:"center"}); q("#db_holdIn").focus(); }
+    sync(); q("#dbOverlay").classList.add("open"); const acc=at==="accept"&&(q("#db_cacc")||q("#db_accm")||q("#dbPreset")); if(acc){ acc.scrollIntoView({block:"center"}); if(acc.focus) acc.focus(); } if(at==="hold"&&q("#db_hold")){ q("#db_hold").scrollIntoView({block:"center"}); q("#db_holdIn").focus(); }
   }
   function read(){
     const v=id=>{ const e=q("#"+id); return e?e.value.trim():""; }, pref=type=>{ const m=v("db_prefm"); return m==="other"?num(v("db_pref"))??0:m===""?null:+m; }, on=id=>!!(q("#"+id)||{}).checked, b=edit.base||{};
     if(edit.kind==="customer") return {...b,id:edit.id,name:v("db_name").toUpperCase(),asn:num(v("db_asn")),community:num(v("db_tag")),active:v("db_status")==="Active",pref:pref("Customer")??100,v4:readRanges(4),v6:readRanges(6),policies:b.policies||[],notes:v("db_notes")};
     const type=edit.type, cust=type==="Customer", bgp=!cust||v("db_bgp")!=="No BGP", tag=v("db_tag2"), sub=tag==="none"?null:num(v("db_sub")), ourIp=v("db_our").toLowerCase(), port=v("db_port")==="1", key=bgp&&on("db_key");
-    return {from:"",...b,id:edit.id,type,bgp,router:v("db_router"),name:v("db_name").toUpperCase(),circuit:v("db_circuit"),asn:bgp?num(v("db_asn")):null,neighbor:v("db_nbr").toLowerCase(),ourIp,iface:v("db_if"),vlan:tag==="none"?null:num(v("db_vlan"))??sub,subif:sub,inner:tag==="two"?num(v("db_inner"))??0:null,routed:lines(v("db_routed")).map(x=>x.toLowerCase()),
-      hops:bgp?num(v("db_hops")):null,send:cust&&bgp?v("db_send"):"",max:bgp?num(v("db_max")):null,dflt:type==="Transit"&&on("db_dflt"),accept:type==="Cache"||type==="Peering"?lines(v("db_accept")):[],bfd:bgp&&on("db_bfd"),bfdT:bgp&&on("db_bfd")?timers(v("db_bfdT")):"",
+    return {from:"",...b,id:edit.id,type,bgp,router:v("db_router"),name:v("db_name").toUpperCase(),circuit:v("db_circuit"),asn:bgp?num(v("db_asn")):null,neighbor:v("db_nbr").toLowerCase(),ourIp,iface:v("db_if"),vlan:tag==="none"?null:num(v("db_vlan"))??sub,subif:sub,inner:tag==="two"?num(v("db_inner"))??0:null,routed:on("db_rt")?lines(v("db_routed")).map(x=>x.toLowerCase()):[],
+      hops:bgp?num(v("db_hops")):null,send:cust&&bgp?v("db_send"):"",max:bgp?num(v("db_max")):null,dflt:type==="Transit"&&on("db_dflt"),accept:(type==="Cache"||type==="Peering")&&v("db_accm")==="only"?lines(v("db_accept")).map(x=>x.toLowerCase()):[],acceptOnly:v("db_accm")==="only",bfd:bgp&&on("db_bfd"),bfdT:bgp&&on("db_bfd")?timers(v("db_bfdT")):"",
       pre:bgp?+v("db_pre"):0,ann:cust?ANN[0]:v("db_ann"),pref:cust?null:pref(type),block:bgp?[...root.querySelectorAll("#db_holdL [data-hold]")].map(x=>x.dataset.hold):[],key,pw:key?v("db_pw"):"",sealed:key?b.sealed||"":"",sealedFor:b.neighbor||"",on:bgp?v("db_on")==="1":port,portUp:!ourIp||port,group:type==="Peering"?edit.group:""};
+  }
+  /* the customer of a connection form, with the ranges as typed there; null when nothing about the customer changed */
+  function editedCustomer(x){
+    if(edit.kind==="customer"||x.type!=="Customer"||!x.bgp||!q("#db_cacc")) return null; const c=C.find(y=>y.name===x.name); if(!c||edit.accFor!==c.name) return null;
+    const l=lines(q("#db_cacc").value).map(y=>y.toLowerCase().replace(/\s+/g," ")); return sameList(l,custRanges(c))?null:{...c,v4:l.filter(y=>!y.includes(":")),v6:l.filter(y=>y.includes(":"))};
   }
   function sync(e){
     const id=e&&e.target.id;
@@ -417,10 +429,13 @@ const DiaBgp=(()=>{
       q("#db_bfdBox").style.display=q("#db_bfd").checked?"":"none"; q("#db_keyBox").style.display=q("#db_key").checked?"":"none"; q("[data-portstate]").style.display=q("#db_our").value.trim()?"":"none";
       q("#dbNames").innerHTML=(t!=="Customer"?[...new Set(S.filter(s=>s.type===t).map(s=>s.name))]:bgp?C.filter(c=>c.active).map(c=>c.name):[...new Set(S.filter(s=>!s.bgp).map(s=>s.name))]).map(n=>`<option value="${E(n)}">`).join("");
       if(t==="Customer"&&bgp&&(id==="db_name"||id==="db_bgp")){ const c=C.find(x=>x.name===q("#db_name").value.trim().toUpperCase()); if(c&&c.asn) q("#db_asn").value=c.asn; }
+      q("#db_rtBox").style.display=q("#db_rt").checked?"":"none"; if(q("#db_accBox")) q("#db_accBox").style.display=q("#db_accm").value==="only"?"":"none";
+      if(t==="Customer"){ const nm=q("#db_name").value.trim().toUpperCase(), c=C.find(x=>x.name===nm), el=q("#db_cacc"); if((c?c.name:"")!==edit.accFor){ edit.accFor=c?c.name:""; el.value=c?custRanges(c).join("\n"):""; } el.disabled=!c;
+        const n=c?S.filter(x=>x.type==="Customer"&&x.bgp&&x.name===c.name&&x.id!==edit.id).length:0; q("#db_caccN").textContent=c?`Loaded from ${c.name}'s policy. A change here updates the customer: ${n?`${n} other connection${n>1?"s":""}, `:""}the Customers tab, and what we refuse from peers and caches.`:""; }
       const y=read(); q("#dbPreset").textContent=bgp?[PRESET[t],t==="Customer"?"We send: "+(SEND_HELP[y.send]||""):"We announce: "+(ANN_HELP[y.ann]||""),t==="Customer"?"":prefNote(t,y.pref)].filter(Boolean).join(" · "):"No BGP: we announce the address as part of our own space. Shut turns the port or subinterface off.";
-      q("#dbPrev").textContent=[portConfig(y)||"The port is already set up in Core Config.",neighborConfig(y)].filter(Boolean).join("\n!\n"); }
+      const ec=editedCustomer(y); q("#dbPrev").textContent=[portConfig(y)||"The port is already set up in Core Config.",neighborConfig(y),ec?customerPolicy(ec):""].filter(Boolean).join("\n!\n"); }
     if(edit.kind==="customer"){ let n=q("#dbPrefNote"); if(!n){ q("#db_prefBox").insertAdjacentHTML("afterend",`<div id="dbPrefNote" style="grid-column:1/-1;font-size:12.5px;color:var(--warning)"></div>`); n=q("#dbPrefNote"); } n.textContent=prefNote("Customer",read().pref); }
-    const x=read(), bad=edit.kind==="customer"?customerProblems(x,C):sessionProblems(x,S,C), touched=edit.id||edit.dirty;
+    const x=read(), ec=editedCustomer(x), bad=edit.kind==="customer"?customerProblems(x,C):ec?customerProblems(ec,C.filter(c=>c.id!==ec.id)).concat(sessionProblems(x,S,C.map(c=>c.id===ec.id?ec:c))):sessionProblems(x,S,C), touched=edit.id||edit.dirty;
     q("#dbErr").innerHTML=touched?bad.map(b=>`<div style="color:var(--danger);font-size:13px">${E(b)}</div>`).join(""):""; q("#dbSave").disabled=bad.length>0; return x;
   }
   async function save(){
@@ -428,8 +443,12 @@ const DiaBgp=(()=>{
     if(cust&&old&&old.name!==x.name&&S.some(s=>s.type==="Customer"&&s.name===old.name)){ alert(`${old.name} has connections. Keep its name, or remove those first.`); return; }
     if(!cust&&x.on&&!(old&&old.on)&&!confirm(`Set ${x.name} (${x.neighbor||portOf(x)}) to no shut?\n\nIt goes live when the next change control is approved.`)) return;
     if(!cust&&x.ann!==ANN[0]&&!(old&&old.ann!==ANN[0])&&!confirm(`Announce ${x.ann} to ${x.name} (${x.neighbor})?\n\nThey will send us traffic for our customers through ${x.router}. Do this only when that router can reach the customers. It takes effect when the next change control is approved.`)) return;
+    const ec=cust?null:editedCustomer(x);
+    if(ec){ const was=C.find(c=>c.id===ec.id), h=custRanges(was), w=custRanges(ec), add=w.filter(p=>!h.includes(p)), gone=h.filter(p=>!w.includes(p));
+      if(!confirm(`Change what we accept from ${ec.name}, on every connection they have?\n\n${add.length?"Added: "+add.join(", ")+"\n":""}${gone.length?"Removed: "+gone.join(", ")+"\n":""}\nIt takes effect when the next change control is approved.`)) return; }
     b.disabled=true;
-    try{ if(!cust&&x.pw) x.sealed=await seal(x.neighbor,x.pw);      // from here on only the encrypted text exists
+    try{ if(ec) await host.save(LISTS.customers,ec.id,{PrefixesV4:ec.v4.join("\n"),PrefixesV6:ec.v6.join("\n"),LastEditor:host.who()});
+      if(!cust&&x.pw) x.sealed=await seal(x.neighbor,x.pw);      // from here on only the encrypted text exists
       cust?await host.save(list,edit.id,toC(x)):await saveRow(edit.id,x);
       close(true); await load(); }catch(e){ alert("Not saved: "+e.message); b.disabled=false; }
   }
